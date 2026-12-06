@@ -1,0 +1,1458 @@
+"""filesearch: find any file or folder on a drive by name, in well under a second. Part of Sonar.
+
+    filesearch build                  index C: from the drive's own file table (asks for admin once)
+    filesearch spandrel esrgan        names containing any of these words, anywhere on C:
+    filesearch *.gguf                 * and ? match the whole name, like in Explorer
+    filesearch --in "C:\\Tools" foo   only inside one folder
+    filesearch here "C:\\Tools"       the window the right-click menu opens
+    filesearch shell-install          add "Fast search here" to the right-click menu and a Start menu
+                                      entry "Sonar" with the shortcut Ctrl+Alt+F (your account only)
+    filesearch shell-uninstall        remove both again
+    filesearch keep-current on|off    optional: catch up every 30 minutes (a scheduled task, off by default)
+    filesearch info
+
+How it stays current without running in the background: NTFS keeps a change
+journal of every create, delete and rename on the drive. Each search first
+reads the journal from where the last search stopped and applies those
+changes to the index, so results always match the drive as it is now. Reading
+the journal needs no administrator rights, but Windows leaves the names out
+of what it gives a normal user, so each changed file is opened by its ID to
+learn its current name. Only the first build (reading the whole file table)
+needs administrator rights.
+"""
+
+from __future__ import annotations
+
+import argparse
+import ctypes
+import ctypes.wintypes as wt
+import datetime as _dt
+import os
+import shutil
+import sqlite3
+import struct
+import subprocess
+import sys
+import time
+import traceback
+import winreg
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+import regsearch as rs  # noqa: E402
+
+kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+kernel32.CreateFileW.restype = wt.HANDLE
+kernel32.CreateFileW.argtypes = [wt.LPCWSTR, wt.DWORD, wt.DWORD, ctypes.c_void_p, wt.DWORD, wt.DWORD, wt.HANDLE]
+kernel32.DeviceIoControl.argtypes = [wt.HANDLE, wt.DWORD, ctypes.c_void_p, wt.DWORD, ctypes.c_void_p, wt.DWORD,
+                                     ctypes.POINTER(wt.DWORD), ctypes.c_void_p]
+kernel32.OpenFileById.restype = wt.HANDLE
+kernel32.OpenFileById.argtypes = [wt.HANDLE, ctypes.c_void_p, wt.DWORD, wt.DWORD, ctypes.c_void_p, wt.DWORD]
+kernel32.GetFinalPathNameByHandleW.restype = wt.DWORD
+kernel32.GetFinalPathNameByHandleW.argtypes = [wt.HANDLE, wt.LPWSTR, wt.DWORD, wt.DWORD]
+kernel32.GetFileInformationByHandle.argtypes = [wt.HANDLE, ctypes.c_void_p]
+kernel32.CloseHandle.argtypes = [wt.HANDLE]
+
+GENERIC_READ = 0x80000000
+SHARE_ALL = 7
+OPEN_EXISTING = 3
+BACKUP_SEMANTICS = 0x02000000
+INVALID_HANDLE = wt.HANDLE(-1).value
+FSCTL_QUERY_USN_JOURNAL = 0x000900F4
+FSCTL_QUERY_FILE_LAYOUT = 0x00090277
+FSCTL_READ_UNPRIVILEGED_USN_JOURNAL = 0x000903AB
+LAYOUT_RESTART, LAYOUT_INCLUDE_NAMES = 0x1, 0x2
+NAME_MAIN, NAME_DOS_ONLY = 0x1, 0x2
+LAYOUT_FILE = struct.Struct("<IIIIQI")   # version, next offset, flags, attributes, file id, first name offset
+LAYOUT_NAME = struct.Struct("<IIQI")     # next offset, flags, parent id, name length (name at +24)
+ERROR_HANDLE_EOF = 38
+ERROR_JOURNAL_ENTRY_DELETED = 1181
+GONE_ERRORS = {2, 3, 87, 1168}  # not found, path not found, invalid parameter (no such id), element not found
+
+REASON_CREATE = 0x100
+REASON_DELETE = 0x200
+REASON_RENAME_OLD = 0x1000
+REASON_RENAME_NEW = 0x2000
+REASON_HARD_LINK = 0x10000
+NAME_REASONS = REASON_CREATE | REASON_DELETE | REASON_RENAME_NEW | REASON_HARD_LINK
+ATTR_DIRECTORY = 0x10
+FILETIME_UNIX = 11644473600
+
+# USN_RECORD_V2: length, major, minor, file id, parent id, usn, time, reason,
+# source info, security id, attributes, name length, name offset
+REC = struct.Struct("<IHHQQqqIIIIHH")
+
+SORT_CAP = 20000      # sort results by path when there are at most this many
+VERB = "Sonar.FastSearchHere"
+VERB_PLACES = [r"Software\Classes\Directory\shell", r"Software\Classes\Directory\Background\shell",
+               r"Software\Classes\Drive\shell"]
+ICON = os.path.join(HERE, "sonar.ico")
+
+
+# --------------------------------------------------------------------------
+# Talking to NTFS
+# --------------------------------------------------------------------------
+
+def s64(n):
+    """File IDs are unsigned 64-bit; SQLite stores signed."""
+    return n - (1 << 64) if n >= (1 << 63) else n
+
+
+def u64(n):
+    return n + (1 << 64) if n < 0 else n
+
+
+def _open(path, access, flags=0):
+    h = kernel32.CreateFileW(path, access, SHARE_ALL, None, OPEN_EXISTING, flags, None)
+    if h in (None, INVALID_HANDLE):
+        raise ctypes.WinError(ctypes.get_last_error())
+    return h
+
+
+def open_root(drive):
+    """A handle on the drive's root folder. Needs no administrator rights."""
+    return _open(drive + "\\", 0, BACKUP_SEMANTICS)
+
+
+def open_volume(drive):
+    """A handle on the whole volume, for reading the file table. Administrator only."""
+    return _open("\\\\.\\" + drive, GENERIC_READ)
+
+
+def _ioctl(h, code, inbuf, out):
+    n = wt.DWORD()
+    ib = ctypes.create_string_buffer(inbuf, len(inbuf)) if inbuf else None
+    ok = kernel32.DeviceIoControl(h, code, ib, len(inbuf) if inbuf else 0, out, len(out), ctypes.byref(n), None)
+    return (n.value, 0) if ok else (0, ctypes.get_last_error())
+
+
+def query_journal(h):
+    """(journal id, first usn still in the journal, next usn)."""
+    out = ctypes.create_string_buffer(96)
+    n, err = _ioctl(h, FSCTL_QUERY_USN_JOURNAL, None, out)
+    if err:
+        raise OSError(err, "this drive has no change journal (it may not be NTFS)")
+    jid, first, nxt = struct.unpack_from("<Qqq", out.raw)
+    return jid, first, nxt
+
+
+def iter_records(data):
+    """USN_RECORD_V2 records in a buffer from the drive (after its 8-byte header).
+    Yields (file id, parent id, usn, timestamp, reason, attributes, name)."""
+    off, n, unpack = 8, len(data), REC.unpack_from
+    while off + 60 <= n:
+        rl, major, _mi, frn, parent, usn, ts, reason, _s, _sec, attrs, nl, no = unpack(data, off)
+        if rl == 0:
+            break
+        if major == 2:
+            yield frn, parent, usn, ts, reason, attrs, data[off + no:off + no + nl].decode("utf-16-le", "surrogatepass")
+        off += rl
+
+
+def layout_files(hvol):
+    """Every file and folder in the volume's file table with all its names
+    (FSCTL_QUERY_FILE_LAYOUT). Yields (file id, attributes, [(parent id, name, is_main)]).
+    Unlike FSCTL_ENUM_USN_DATA this gives every hard link, not one name per
+    file, and it was just as fast here (1.5 million files in 11 s). Old 8.3
+    short names are left out."""
+    out = ctypes.create_string_buffer(1 << 20)
+    flags = LAYOUT_RESTART | LAYOUT_INCLUDE_NAMES
+    while True:
+        n, err = _ioctl(hvol, FSCTL_QUERY_FILE_LAYOUT, struct.pack("<IIII16x", 0, flags, 0, 0), out)
+        flags = LAYOUT_INCLUDE_NAMES
+        if err == ERROR_HANDLE_EOF:
+            return
+        if err:
+            raise ctypes.WinError(err)
+        yield from parse_layout(ctypes.string_at(out, n))
+
+
+def parse_layout(data):
+    """One QUERY_FILE_LAYOUT_OUTPUT buffer -> (file id, attributes, [(parent, name, is_main)])."""
+    unpack_file, unpack_name = LAYOUT_FILE.unpack_from, LAYOUT_NAME.unpack_from
+    count, off = struct.unpack_from("<II", data)
+    for _ in range(count):
+        _ver, nxt, _fl, attrs, frn, first_name = unpack_file(data, off)
+        names, no = [], off + first_name if first_name else 0
+        while no:
+            nn, nflags, parent, nl = unpack_name(data, no)
+            if nflags != NAME_DOS_ONLY:
+                names.append((parent, data[no + 24:no + 24 + nl].decode("utf-16-le", "surrogatepass"),
+                              bool(nflags & NAME_MAIN)))
+            no = no + nn if nn else 0
+        yield frn, attrs, names
+        if not nxt:
+            break
+        off += nxt
+
+
+class JournalReader:
+    """Reads the change journal from a given point, as a normal user (no names)."""
+
+    def __init__(self, hroot, journal_id, start):
+        self.h, self.jid, self.next_usn = hroot, journal_id, start
+
+    def chunks(self):
+        out = ctypes.create_string_buffer(1 << 18)
+        while True:
+            inb = struct.pack("<qIIQQQHH4x", self.next_usn, 0xFFFFFFFF, 0, 0, 0, self.jid, 2, 2)
+            n, err = _ioctl(self.h, FSCTL_READ_UNPRIVILEGED_USN_JOURNAL, inb, out)
+            if err:
+                raise OSError(err, f"could not read the change journal (error {err})")
+            data = ctypes.string_at(out, n)
+            nxt = struct.unpack_from("<q", data)[0]
+            if n <= 8 or nxt == self.next_usn:
+                self.next_usn = nxt
+                return
+            self.next_usn = nxt
+            yield data
+
+
+def file_id(h):
+    buf = ctypes.create_string_buffer(52)
+    if not kernel32.GetFileInformationByHandle(h, buf):
+        raise ctypes.WinError(ctypes.get_last_error())
+    hi, lo = struct.unpack_from("<II", buf.raw, 44)
+    return (hi << 32) | lo
+
+
+def id_of_path(path):
+    h = _open(path, 0, BACKUP_SEMANTICS)
+    try:
+        return file_id(h)
+    finally:
+        kernel32.CloseHandle(h)
+
+
+def path_of_id(hroot, frn):
+    """Current full path of a file ID, or (None, error code) if it can't be opened."""
+    desc = ctypes.create_string_buffer(struct.pack("<IIq8x", 24, 0, s64(frn)), 24)
+    h = kernel32.OpenFileById(hroot, desc, 0, SHARE_ALL, None, BACKUP_SEMANTICS)
+    if h in (None, INVALID_HANDLE):
+        return None, ctypes.get_last_error()
+    try:
+        size = 1024
+        while True:
+            buf = ctypes.create_unicode_buffer(size)
+            n = kernel32.GetFinalPathNameByHandleW(h, buf, size, 0)
+            if n == 0:
+                return None, ctypes.get_last_error()
+            if n < size:
+                p = buf.value
+                return (p[4:] if p.startswith("\\\\?\\") else p), 0
+            size = n + 1
+    finally:
+        kernel32.CloseHandle(h)
+
+
+def filetime_to_unix(ft):
+    return ft / 1e7 - FILETIME_UNIX
+
+
+# --------------------------------------------------------------------------
+# The index: one SQLite file per drive
+# --------------------------------------------------------------------------
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS e (frn INTEGER PRIMARY KEY, parent INTEGER NOT NULL, name TEXT NOT NULL, dir INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS x (frn INTEGER NOT NULL, parent INTEGER NOT NULL, name TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS x_frn ON x (frn);
+CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v);
+"""
+# e: every file and folder under its main name. x: the other names of files
+# that have more than one (hard links; Windows' own files in WinSxS are also
+# linked into System32 and Program Files, and uv links packages from its cache).
+
+FTS_TABLES = [
+    "CREATE VIRTUAL TABLE fe USING fts5(name, content='e', content_rowid='frn', tokenize='trigram', detail='none')",
+    "CREATE VIRTUAL TABLE fx USING fts5(name, content='x', content_rowid='rowid', tokenize='trigram', detail='none')",
+]
+FTS_TRIGGERS = [
+    "CREATE TRIGGER e_ai AFTER INSERT ON e BEGIN INSERT INTO fe(rowid, name) VALUES (new.frn, new.name); END",
+    "CREATE TRIGGER e_ad AFTER DELETE ON e BEGIN INSERT INTO fe(fe, rowid, name) VALUES ('delete', old.frn, old.name); END",
+    "CREATE TRIGGER e_au AFTER UPDATE ON e BEGIN INSERT INTO fe(fe, rowid, name) VALUES ('delete', old.frn, old.name); "
+    "INSERT INTO fe(rowid, name) VALUES (new.frn, new.name); END",
+    "CREATE TRIGGER x_ai AFTER INSERT ON x BEGIN INSERT INTO fx(rowid, name) VALUES (new.rowid, new.name); END",
+    "CREATE TRIGGER x_ad AFTER DELETE ON x BEGIN INSERT INTO fx(fx, rowid, name) VALUES ('delete', old.rowid, old.name); END",
+    "CREATE TRIGGER x_au AFTER UPDATE ON x BEGIN INSERT INTO fx(fx, rowid, name) VALUES ('delete', old.rowid, old.name); "
+    "INSERT INTO fx(rowid, name) VALUES (new.rowid, new.name); END",
+]
+# fe and fx: a full-text index of every 3-letter piece of every name (SQLite's
+# trigram index), so a search reads a few index pages instead of all 1.5
+# million names. They hold no names of their own, only pointers into e and x,
+# and the triggers keep them in step with every insert and delete. Never
+# VACUUM this file: x has no key column of its own, and VACUUM may renumber
+# its rows, which would leave fx pointing at the wrong names.
+
+
+def has_fts(con):
+    return con.execute("SELECT 1 FROM sqlite_master WHERE name='fe'").fetchone() is not None
+
+
+def add_fts(con):
+    """Create the full-text index from what e and x hold now. Call inside a
+    transaction, so the tables and their triggers appear together or not at all."""
+    for sql in FTS_TABLES:
+        con.execute(sql)
+    con.execute("INSERT INTO fe(fe) VALUES('rebuild')")
+    con.execute("INSERT INTO fx(fx) VALUES('rebuild')")
+    for sql in FTS_TRIGGERS:
+        con.execute(sql)
+
+
+def ensure_fts(con):
+    """Adds the full-text index to an index file made before it existed (about
+    10 s, once). True if it was added now, False if it was already there, None
+    if this SQLite cannot make one (searches then scan every name, as before)."""
+    if has_fts(con):
+        return False
+    con.execute("BEGIN IMMEDIATE")
+    try:
+        if has_fts(con):  # another process added it while we waited
+            con.execute("ROLLBACK")
+            return False
+        add_fts(con)
+        con.execute("COMMIT")
+        return True
+    except sqlite3.OperationalError:
+        con.execute("ROLLBACK")
+        return None
+    except BaseException:
+        if con.in_transaction:
+            con.execute("ROLLBACK")
+        raise
+
+
+def norm_folder(folder):
+    """A folder from the command line or from Explorer, made absolute.
+    Explorer passes a drive's root as "C:\\", and Windows' argument rules read
+    the backslash there as escaping the quote, so it arrives as C:" . Stray
+    quotes are dropped, and a bare C: means the root of C:, not the current
+    folder on that drive (which is what os.path.abspath would give)."""
+    f = folder.strip().strip('"').strip()
+    if len(f) == 2 and f[1] == ":":
+        f += "\\"
+    return os.path.abspath(f)
+
+
+def norm_drive(d):
+    d = (d or "C:").strip().rstrip("\\/")
+    if len(d) != 2 or d[1] != ":" or not d[0].isalpha():
+        raise ValueError(f"not a drive: {d!r}")
+    return d[0].upper() + ":"
+
+
+def db_path(drive):
+    return os.path.join(rs.DATA_DIR, f"files-{drive[0]}.db")
+
+
+def open_index(drive, path=None):
+    path = path or db_path(drive)
+    if not os.path.exists(path):
+        return None
+    con = sqlite3.connect(path, timeout=30, isolation_level=None)
+    con.execute("PRAGMA busy_timeout=30000")
+    con.executescript(SCHEMA)  # adds anything an older index file lacks
+    return con
+
+
+def read_meta(con):
+    return dict(con.execute("SELECT k, v FROM meta"))
+
+
+def split_names(frn, names):
+    """(main (parent, name) or None, [other (parent, name)]) for one file."""
+    names = [(p, n, m) for p, n, m in names if p != frn]  # the root folder is its own parent
+    if not names:
+        return None, []
+    i = next((k for k, x in enumerate(names) if x[2]), 0)
+    return (names[i][0], names[i][1]), [(p, n) for k, (p, n, _m) in enumerate(names) if k != i]
+
+
+def build_index_file(path, drive, files, journal_id, next_usn, root):
+    """files: iterable of (frn, attributes, [(parent, name, is_main)])."""
+    if os.path.exists(path):
+        os.remove(path)
+    con = sqlite3.connect(path, isolation_level=None)
+    con.executescript("PRAGMA journal_mode=OFF; PRAGMA synchronous=OFF;" + SCHEMA)
+    con.execute("BEGIN")
+    rows, extra, count, links = [], [], 0, 0
+    for frn, attrs, names in files:
+        main, others = split_names(frn, names)
+        if main is None:
+            continue
+        sf = s64(frn)
+        rows.append((sf, s64(main[0]), main[1], 1 if attrs & ATTR_DIRECTORY else 0))
+        extra.extend((sf, s64(p), n) for p, n in others)
+        if len(rows) >= 50000:
+            con.executemany("INSERT OR REPLACE INTO e VALUES (?,?,?,?)", rows)
+            count += len(rows)
+            rows.clear()
+        if len(extra) >= 50000:
+            con.executemany("INSERT INTO x VALUES (?,?,?)", extra)
+            links += len(extra)
+            extra.clear()
+    con.executemany("INSERT OR REPLACE INTO e VALUES (?,?,?,?)", rows)
+    con.executemany("INSERT INTO x VALUES (?,?,?)", extra)
+    count, links = count + len(rows), links + len(extra)
+    now = time.time()
+    con.executemany("INSERT OR REPLACE INTO meta VALUES (?,?)", [
+        ("drive", drive), ("journal", str(journal_id)), ("next_usn", next_usn), ("root", s64(root)),
+        ("built", now), ("updated", now), ("count", count), ("links", links)])
+    con.execute("SAVEPOINT fts")
+    try:
+        add_fts(con)  # after the bulk load, so the triggers don't slow it down
+        con.execute("RELEASE fts")
+    except sqlite3.OperationalError:  # no trigram support: the index still works, by scanning
+        con.execute("ROLLBACK TO fts")
+        con.execute("RELEASE fts")
+    con.execute("COMMIT")
+    con.close()
+    return count, links
+
+
+kernel32.FindFirstFileNameW.restype = wt.HANDLE
+kernel32.FindFirstFileNameW.argtypes = [wt.LPCWSTR, wt.DWORD, ctypes.POINTER(wt.DWORD), wt.LPWSTR]
+kernel32.FindNextFileNameW.argtypes = [wt.HANDLE, ctypes.POINTER(wt.DWORD), wt.LPWSTR]
+kernel32.FindClose.argtypes = [wt.HANDLE]
+
+
+def all_names(path):
+    """Every full path of a file (more than one for hard links)."""
+    drive = path[:2]
+    buf = ctypes.create_unicode_buffer(32768)
+    n = wt.DWORD(32768)
+    h = kernel32.FindFirstFileNameW(path, 0, ctypes.byref(n), buf)
+    if h in (None, INVALID_HANDLE):
+        return [path]
+    out = [drive + buf.value]
+    try:
+        while True:
+            n.value = 32768
+            if not kernel32.FindNextFileNameW(h, ctypes.byref(n), buf):
+                break
+            out.append(drive + buf.value)
+    finally:
+        kernel32.FindClose(h)
+    return out
+
+
+class LiveFiles:
+    """What apply_journal needs from the real drive."""
+
+    def __init__(self, hroot):
+        self.hroot = hroot
+        self.dir_ids = {}
+
+    def path(self, frn):
+        return path_of_id(self.hroot, frn)
+
+    def names(self, path, is_dir):
+        return [path] if is_dir else all_names(path)
+
+    def parent_id(self, path):
+        folder = path.rsplit("\\", 1)[0]
+        if len(folder) == 2:
+            folder += "\\"
+        key = folder.lower()
+        if key not in self.dir_ids:
+            try:
+                self.dir_ids[key] = id_of_path(folder)
+            except OSError:
+                self.dir_ids[key] = None
+        return self.dir_ids[key]
+
+
+def _add_missing_folders(con, named, live, root):
+    """Puts in any folder above a changed file that the index has never seen,
+    so the file's path can be rebuilt. Only needed after a gap: a folder made
+    while the index was not following the journal has no record of its own,
+    only its newer contents do. Returns how many folders were added."""
+    added, have = 0, set()
+    for folder_id, path in named:
+        folder = path.rstrip("\\").rsplit("\\", 1)[0]
+        for _ in range(256):  # a folder chain is never deeper than this; stops a loop on a bad link
+            if folder_id is None or folder_id == root or folder_id in have:
+                break
+            if con.execute("SELECT 1 FROM e WHERE frn=?", (s64(folder_id),)).fetchone():
+                have.add(folder_id)
+                break
+            parent_id, name = live.parent_id(folder), folder.rsplit("\\", 1)[-1]
+            if parent_id is None or not name or name.endswith(":"):
+                break
+            con.execute("INSERT INTO e VALUES (?,?,?,1)", (s64(folder_id), s64(parent_id), name))
+            have.add(folder_id)
+            added += 1
+            folder_id, folder = parent_id, folder.rsplit("\\", 1)[0]
+    return added
+
+
+def apply_journal(con, records, live):
+    """Apply change-journal records to the index. records: iterable of
+    (frn, parent, usn, ts, reason, attrs, name). Names and parent folders are
+    taken from the file as it is now (live.path, live.names, live.parent_id),
+    never from the record, which may describe an old name. Returns counts."""
+    touched, deleted = {}, set()
+    for frn, _parent, _usn, _ts, reason, attrs, _name in records:
+        if not reason & NAME_REASONS:
+            continue
+        if reason & REASON_DELETE:
+            deleted.add(frn)  # a file ID is never reused: NTFS bumps its sequence number
+        else:
+            touched[frn] = attrs
+    rows, extra, unresolved, places = [], [], 0, []
+    for frn, attrs in touched.items():
+        if frn in deleted:
+            continue
+        path, err = live.path(frn)
+        if not path:
+            if err in GONE_ERRORS:
+                deleted.add(frn)
+            else:
+                unresolved += 1
+            continue
+        is_dir = bool(attrs & ATTR_DIRECTORY)
+        named = []
+        for p in live.names(path, is_dir):
+            parent, name = live.parent_id(p), p.rstrip("\\").rsplit("\\", 1)[-1]
+            if parent is not None and name and not name.endswith(":"):
+                named.append((parent, name))
+                places.append((parent, p))
+        if not named:
+            unresolved += 1
+            continue
+        sf = s64(frn)
+        rows.append((sf, s64(named[0][0]), named[0][1], 1 if is_dir else 0))
+        extra.extend((sf, s64(p), n) for p, n in named[1:])
+    # Delete, then insert: INSERT OR REPLACE would not fire the delete trigger,
+    # and the full-text index would keep the old name.
+    con.executemany("DELETE FROM x WHERE frn=?", [(r[0],) for r in rows])
+    con.executemany("DELETE FROM e WHERE frn=?", [(r[0],) for r in rows])
+    con.executemany("INSERT INTO e VALUES (?,?,?,?)", rows)
+    con.executemany("INSERT INTO x VALUES (?,?,?)", extra)
+    gone = [(s64(f),) for f in deleted]
+    removed = max(con.executemany("DELETE FROM e WHERE frn=?", gone).rowcount, 0)  # not counting trigger rows
+    con.executemany("DELETE FROM x WHERE frn=?", gone)
+    root = con.execute("SELECT v FROM meta WHERE k='root'").fetchone()
+    folders = _add_missing_folders(con, places, live, u64(int(root[0])) if root else None)
+    return {"updated": len(rows) + folders, "removed": removed, "unresolved": unresolved}
+
+
+def index_gap(meta):
+    """{'from': t, 'to': t} when the index may be missing changes made between
+    those times (unix seconds), else None. Only a rebuild clears it."""
+    if meta.get("gap_from") is None:
+        return None
+    return {"from": float(meta["gap_from"]), "to": float(meta.get("gap_to") or meta["gap_from"])}
+
+
+def update(con, drive):
+    """Bring the index up to date from the change journal. Returns a stats
+    dict; stats['gap'] is index_gap() of the index afterwards.
+
+    The journal is a ring of fixed size. When it has moved on past the last
+    update (a busy hour, or a PC asleep while the catch-up task should have
+    run), or was deleted and made again, the changes in between are gone. The
+    index then carries on from the oldest change the journal still holds, so
+    everything from there on is found, and it notes the gap until the next
+    build fills it."""
+    t0 = time.time()
+    hroot = open_root(drive)
+    try:
+        for attempt in range(3):
+            con.execute("BEGIN IMMEDIATE")
+            try:
+                meta = read_meta(con)
+                jid, first, _nxt = query_journal(hroot)
+                start, gap_found = int(meta["next_usn"]), False
+                if str(jid) != str(meta["journal"]) or start < first:
+                    start, gap_found = first, True
+                reader = JournalReader(hroot, jid, start)
+                oldest = []  # time of the first change read: after a gap, where the index picks up again
+
+                def records():
+                    for chunk in reader.chunks():
+                        for r in iter_records(chunk):
+                            if not oldest:
+                                oldest.append(filetime_to_unix(r[3]))
+                            yield r
+                try:
+                    stats = apply_journal(con, records(), LiveFiles(hroot))
+                except OSError as e:
+                    if e.errno != ERROR_JOURNAL_ENTRY_DELETED or attempt == 2:
+                        raise
+                    con.execute("ROLLBACK")  # the journal moved on while it was being read: start again
+                    continue
+                now = time.time()
+                rows = [("next_usn", reader.next_usn), ("updated", now), ("journal", str(jid))]
+                if gap_found:
+                    old = index_gap(meta)
+                    since = old["from"] if old else float(meta["updated"])
+                    until = oldest[0] if oldest and since <= oldest[0] <= now else now
+                    rows += [("gap_from", since), ("gap_to", until)]
+                con.executemany("INSERT OR REPLACE INTO meta VALUES (?,?)", rows)
+                con.execute("COMMIT")
+                break
+            except BaseException:
+                if con.in_transaction:
+                    con.execute("ROLLBACK")
+                raise
+    finally:
+        kernel32.CloseHandle(hroot)
+    stats["gap"] = index_gap(read_meta(con))
+    stats["seconds"] = time.time() - t0
+    return stats
+
+
+def try_update(con, drive):
+    """update(), where a change journal that cannot be read is a note in the
+    stats (stats['error']), and the index is searched as it is."""
+    try:
+        return update(con, drive)
+    except OSError as e:
+        return {"gap": index_gap(read_meta(con)), "error": e.strerror or str(e)}
+
+
+def gap_text(gap, fix="`filesearch build` fills the gap."):
+    """What a gap in the index means, and the fix, in one line."""
+    a, b = (_dt.datetime.fromtimestamp(gap[k]) for k in ("from", "to"))
+    until = f"{b:%H:%M}" if b.date() == a.date() else when_text(gap["to"])
+    return f"Changes made between {when_text(gap['from'])} and {until} may be missing. {fix}"
+
+
+# --------------------------------------------------------------------------
+# Searching
+# --------------------------------------------------------------------------
+
+def like_pattern(term):
+    """'foo' -> '%foo%' (anywhere in the name); with * or ? the whole name must match."""
+    esc = term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    if "*" in term or "?" in term:
+        return esc.replace("*", "%").replace("?", "_")
+    return "%" + esc + "%"
+
+
+def _wild_match(name, term):
+    """* and ? only, as in Explorer: [ is a plain character (as it is to LIKE)."""
+    import fnmatch
+    return fnmatch.fnmatchcase(name.casefold(), term.casefold().replace("[", "[[]"))
+
+
+def _has(name, term):
+    if "*" in term or "?" in term:
+        return _wild_match(name, term)
+    return term.casefold() in name.casefold()
+
+
+class Paths:
+    """Rebuilds full paths from parent links, remembering every folder it has seen."""
+
+    def __init__(self, con, drive, root):
+        self.con, self.root = con, root
+        self.cache = {root: drive}
+        self.under_cache = {}
+
+    def _row(self, frn):
+        return self.con.execute("SELECT parent, name FROM e WHERE frn=?", (frn,)).fetchone()
+
+    def folder(self, frn):
+        chain, f = [], frn
+        while f not in self.cache:
+            row = self._row(f)
+            if row is None or len(chain) > 256:
+                for g, _ in chain:
+                    self.cache[g] = None
+                self.cache[f] = None
+                return None
+            chain.append((f, row[1]))
+            f = row[0]
+        base = self.cache[f]
+        for g, name in reversed(chain):
+            base = None if base is None else base + "\\" + name
+            self.cache[g] = base
+        return base
+
+    def under(self, frn, target):
+        """Is folder frn the target folder or inside it?"""
+        chain, f, found = [], frn, None
+        while found is None:
+            if f == target:
+                found = True
+            elif f in self.under_cache:
+                found = self.under_cache[f]
+            elif f == self.root:
+                found = False
+            else:
+                row = self._row(f)
+                if row is None or len(chain) > 256:
+                    found = False
+                else:
+                    chain.append(f)
+                    f = row[0]
+        for g in chain:
+            self.under_cache[g] = found
+        return found
+
+
+def plain_run(term):
+    """The longest stretch of a term with no wildcards in it."""
+    if "*" in term or "?" in term:
+        return max(term.replace("?", "*").split("*"), key=len)
+    return term
+
+
+def trigram_query(run):
+    """A full-text query for names holding every 3-letter piece of run. It can
+    find a few names that hold the pieces in another order; the exact check in
+    Python throws those out."""
+    pieces = sorted({run[i:i + 3] for i in range(len(run) - 2)})
+    return " AND ".join('"' + p.replace('"', '""') + '"' for p in pieces)
+
+
+def _fts_rows(con, term):
+    q = trigram_query(plain_run(term))
+    for frn, parent, name, is_dir in con.execute(
+            "SELECT e.frn, e.parent, e.name, e.dir FROM fe JOIN e ON e.frn = fe.rowid WHERE fe MATCH ?", (q,)):
+        yield ("e", frn), frn, parent, name, is_dir
+    for rid, frn, parent, name in con.execute(
+            "SELECT x.rowid, x.frn, x.parent, x.name FROM fx JOIN x ON x.rowid = fx.rowid WHERE fx MATCH ?", (q,)):
+        yield ("x", rid), frn, parent, name, 0
+
+
+def _fts_candidates(con, terms, all_terms):
+    """Rows matching the terms, found through the full-text index and then
+    checked exactly. None when a term is too short for it (under 3 letters
+    without wildcards) and every name has to be scanned instead."""
+    runs = {t: plain_run(t) for t in terms}
+    usable = [t for t in terms if len(runs[t]) >= 3]
+    if not usable or (not all_terms and len(usable) < len(terms)):
+        return None
+    if all_terms:
+        lead = max(usable, key=lambda t: len(runs[t]))
+        return ((frn, parent, name, d) for _k, frn, parent, name, d in _fts_rows(con, lead)
+                if all(_has(name, t) for t in terms))
+    return _fts_union(con, terms)
+
+
+def _fts_union(con, terms):
+    seen = set()
+    for t in terms:
+        for key, frn, parent, name, d in _fts_rows(con, t):
+            if key not in seen and _has(name, t):
+                seen.add(key)
+                yield frn, parent, name, d
+
+
+def search(con, drive, terms, in_folder=None, all_terms=False, limit=500, fts=None):
+    """Returns dict: results [(path, is_dir)], total, sorted, orphans, seconds,
+    method ('index' when the full-text index answered, 'scan' when every name
+    was read). fts=False forces the scan."""
+    t0 = time.time()
+    limit = max(limit or 0, 0)  # 0 (or less) means no limit
+    meta = read_meta(con)
+    root = int(meta["root"])
+    rows = None
+    if fts is not False and has_fts(con):
+        rows = _fts_candidates(con, terms, all_terms)
+    method = "index" if rows is not None else "scan"
+    if rows is None:
+        rows = _scan_rows(con, terms, all_terms)
+    paths = Paths(con, drive, root)
+    target = None
+    if in_folder:
+        folder = norm_folder(in_folder)
+        if len(folder.rstrip("\\")) > 2:
+            target = s64(id_of_path(folder))
+    kept, total = [], 0
+    for _frn, parent, name, is_dir in rows:
+        if target is not None and not paths.under(parent, target):
+            continue
+        total += 1
+        if len(kept) < SORT_CAP:
+            kept.append((parent, name, is_dir))
+    results, orphans = [], 0
+    is_sorted = total <= SORT_CAP
+    for parent, name, is_dir in kept:
+        if not is_sorted and limit and len(results) >= limit:
+            break  # too many to sort: paths are needed only for the rows shown
+        base = paths.folder(parent)
+        if base is None:
+            orphans += 1
+            continue
+        results.append((base + "\\" + name, bool(is_dir)))
+    if is_sorted:
+        results.sort(key=lambda r: r[0].lower())
+    if limit:
+        results = results[:limit]
+    return {"results": results, "total": total, "sorted": is_sorted, "orphans": orphans,
+            "seconds": time.time() - t0, "method": method}
+
+
+def _scan_rows(con, terms, all_terms):
+    """Every name read and tested: for terms too short for the full-text index."""
+    ascii_terms = [t for t in terms if t.isascii()]
+    other_terms = [t for t in terms if not t.isascii()]
+    joiner = " AND " if all_terms else " OR "
+    conds, params = [], []
+    for t in ascii_terms:
+        conds.append("name LIKE ? ESCAPE '\\'")
+        params.append(like_pattern(t))
+    if other_terms:
+        # SQLite's LIKE ignores case for English letters only, so other
+        # alphabets are matched in Python (slower, still under a second).
+        con.create_function("fs_has", 2, lambda n, t: 1 if _has(n, t) else 0, deterministic=True)
+        for t in other_terms:
+            conds.append("fs_has(name, ?)")
+            params.append(t)
+    where = joiner.join(conds)
+    sql = (f"SELECT frn, parent, name, dir FROM e WHERE {where} "
+           f"UNION ALL SELECT frn, parent, name, 0 FROM x WHERE {where}")
+    return con.execute(sql, params + params)
+
+
+# --------------------------------------------------------------------------
+# Building (administrator helper) and keeping current
+# --------------------------------------------------------------------------
+
+def helper_build(workdir):
+    import cleanroom as cr
+    cfg = cr.read_json(os.path.join(workdir, "config.json"))
+    drive = cfg["drive"]
+    t0 = time.time()
+    try:
+        hvol = open_volume(drive)
+        try:
+            jid, _first, nxt = query_journal(hvol)
+            root = id_of_path(drive + "\\")
+            count, links = build_index_file(os.path.join(workdir, "index.db"), drive, layout_files(hvol),
+                                            jid, nxt, root)
+        finally:
+            kernel32.CloseHandle(hvol)
+        cr.write_json(os.path.join(workdir, "result.json"),
+                      {"ok": True, "count": count, "links": links, "seconds": round(time.time() - t0, 1),
+                       "peak_mb": cr.peak_memory_mb()})
+    except Exception:
+        cr.write_json(os.path.join(workdir, "result.json"), {"ok": False, "error": traceback.format_exc()})
+
+
+kernel32.GetVolumeInformationW.argtypes = [wt.LPCWSTR, wt.LPWSTR, wt.DWORD, ctypes.c_void_p, ctypes.c_void_p,
+                                           ctypes.c_void_p, wt.LPWSTR, wt.DWORD]
+
+
+def drive_problem(drive):
+    """Why a drive can't have an index, or None. Checked before any prompt,
+    so nobody approves administrator rights for a build that can't work."""
+    if not os.path.exists(drive + "\\"):
+        return f"there is no drive {drive}"
+    name = ctypes.create_unicode_buffer(64)
+    if kernel32.GetVolumeInformationW(drive + "\\", None, 0, None, None, None, name, 64) and name.value != "NTFS":
+        return f"{drive} uses {name.value}, and filesearch needs NTFS"
+    return None
+
+
+def cmd_build(drive):
+    import cleanroom as cr
+    problem = drive_problem(drive)
+    if problem:
+        print(f"filesearch: {problem}", file=sys.stderr)
+        return 2
+    workdir = os.path.join(rs.DATA_DIR, f"files-build-{drive[0]}")
+    shutil.rmtree(workdir, ignore_errors=True)
+    os.makedirs(workdir)
+    cr.write_json(os.path.join(workdir, "config.json"), {"drive": drive})
+    t0 = time.time()
+    print(f"Windows will ask for administrator rights, to read the file table of {drive}.", flush=True)
+    try:
+        helper = cr.launch_helper("_build", workdir, script="filesearch.py")
+    except cr.Cancelled as e:
+        shutil.rmtree(workdir, ignore_errors=True)
+        print(e)
+        return 1
+    print("Reading the file table...", flush=True)
+    cr.wait_for_file(os.path.join(workdir, "result.json"), helper, "reading the file table", timeout=3600)
+    kernel32.CloseHandle(helper)
+    r = cr.read_json(os.path.join(workdir, "result.json"))
+    if not r.get("ok"):
+        print("The build failed:\n" + r.get("error", "unknown error"))
+        return 1
+    try:
+        os.replace(os.path.join(workdir, "index.db"), db_path(drive))
+    except PermissionError:
+        shutil.rmtree(workdir, ignore_errors=True)
+        print(f"The new index could not replace {db_path(drive)}: another program has it open. "
+              "Close the Sonar window, then run the build again.")
+        return 1
+    shutil.rmtree(workdir, ignore_errors=True)
+    con = open_index(drive)
+    try:
+        st = try_update(con, drive)
+    finally:
+        con.close()
+    size = os.path.getsize(db_path(drive)) / 1048576
+    print(f"Indexed {rs.plural(r['count'], 'file and folder', 'files and folders')} on {drive} "
+          f"in {time.time() - t0:.0f} s. The index is {size:.0f} MB, in {rs.DATA_DIR}.")
+    if st.get("error"):
+        print(f"Changes made during the build may be missing: could not read the change journal ({st['error']}).")
+    return 0
+
+
+# --------------------------------------------------------------------------
+# Output and the command line
+# --------------------------------------------------------------------------
+
+def age_text(t):
+    s = time.time() - t
+    if s < 90:
+        return f"{s:.0f} s"
+    if s < 5400:
+        return f"{s / 60:.0f} min"
+    if s < 2 * 86400:
+        return f"{s / 3600:.1f} h"
+    return f"{s / 86400:.0f} days"
+
+
+def when_text(t):
+    d = _dt.datetime.fromtimestamp(t)
+    return f"{d.day} {d:%b %H:%M}" if d.year == _dt.datetime.now().year else f"{d.day} {d:%b %Y %H:%M}"
+
+
+def peak_mb():
+    import cleanroom as cr
+    return cr.peak_memory_mb()
+
+
+def no_index_text(drive):
+    return f"No index of {drive} yet. `filesearch build` makes one (it asks for administrator rights once)."
+
+
+def run_search(drive, terms, in_folder=None, all_terms=False, limit=500, do_update=True, out=rs.note):
+    con = open_index(drive)
+    if con is None:
+        out(no_index_text(drive))
+        return None
+    try:
+        if not has_fts(con):
+            out("Adding the full-text index to the file index (once, about 10 s)...")
+            ensure_fts(con)
+        st = try_update(con, drive) if do_update else None
+        r = search(con, drive, terms, in_folder, all_terms, limit)
+        r["update"] = st
+        r["meta"] = read_meta(con)
+        return r
+    finally:
+        con.close()
+
+
+def print_results(r, out=print, say=rs.note, numbered=False, stats=False):
+    """Paths go to out (stdout), one per line, folders ending in a backslash;
+    the summary goes to say (stderr), so the paths can be piped or saved."""
+    for i, (p, is_dir) in enumerate(r["results"], 1):
+        line = p + ("\\" if is_dir else "")
+        out(f"{i:>4}  {line}" if numbered else line)
+    shown, total = len(r["results"]), r["total"]
+    if total > shown:
+        order = "" if r["sorted"] else " Too many to sort, so they are in index order."
+        say(f"Showing {shown:,} of {total:,}.{order} Narrow the search, or use --limit 0.")
+    line = f"{rs.plural(total, 'match', 'matches')} in {r['seconds']:.2f} s."
+    if r.get("method") == "scan":
+        line += " Short words read every name: a word of 3 or more letters is instant."
+    say(line)
+    if r["orphans"]:
+        say(f"Skipped {rs.plural(r['orphans'], 'match', 'matches')} in folders the index no longer has.")
+    meta, st = r["meta"], r["update"] or {}
+    gap = index_gap(meta)
+    if st.get("error"):
+        say(f"Changes since {when_text(float(meta['updated']))} may be missing: "
+            f"could not read the change journal ({st['error']}).")
+    if gap:
+        say(gap_text(gap))
+    if stats:
+        caught = (f"caught up first: {rs.plural(st['updated'] + st['removed'], 'change')} in {st['seconds']:.2f} s"
+                  if "seconds" in st else f"not caught up, last caught up {age_text(float(meta['updated']))} ago")
+        say(f"Index of {meta['drive']} built {when_text(float(meta['built']))}, {caught}. "
+            f"Peak memory {peak_mb()} MB.")
+
+
+def _pause_and_fail():
+    try:
+        input("Press Enter to close.")
+    except (EOFError, KeyboardInterrupt):
+        pass
+    return 1
+
+
+def cmd_here(folder):
+    folder = norm_folder(folder)
+    drive = norm_drive(folder[:2])
+    print(f"Fast search in {folder}")
+    if open_index(drive) is None:
+        try:
+            ans = input(f"There is no index of {drive} yet. Build it now? It asks for administrator rights once. "
+                        "[y/n] ")
+        except (EOFError, KeyboardInterrupt):
+            return 0
+        if ans.strip().lower() not in ("y", "yes"):
+            return 0
+        if cmd_build(drive):
+            return _pause_and_fail()
+    last = []
+    while True:
+        try:
+            q = input("\nSearch (a number opens that result in Explorer, empty line closes): ").strip()
+        except (EOFError, KeyboardInterrupt):
+            return 0
+        if not q:
+            return 0
+        if q.isdigit() and last and 1 <= int(q) <= len(last):
+            subprocess.Popen(f'explorer /select,"{last[int(q) - 1][0]}"')
+            continue
+        try:
+            r = run_search(drive, q.split(), in_folder=folder, limit=200)
+        except Exception as e:  # keep the window open so the message can be read
+            print(f"Search failed: {e}")
+            return _pause_and_fail()
+        if r is None:
+            return _pause_and_fail()
+        last = r["results"]
+        print_results(r, numbered=True)
+
+
+def _python_exe():
+    exe = sys.executable
+    if os.path.basename(exe).lower() == "pythonw.exe":
+        exe = os.path.join(os.path.dirname(exe), "python.exe")
+    return exe
+
+
+def verb_command():
+    # pythonw: the window opens without a console window behind it
+    return subprocess.list2cmdline([_pythonw(), os.path.join(HERE, "filesearch.py"), "here"]) + ' "%V"'
+
+
+def _read_default(root, path):
+    try:
+        with winreg.OpenKey(root, path) as k:
+            return winreg.QueryValueEx(k, "")[0]
+    except FileNotFoundError:
+        return None
+
+
+SHELL_STATE = os.path.join(rs.DATA_DIR, "shell-verb.json")
+
+
+def _exists(root, path):
+    try:
+        winreg.OpenKey(root, path).Close()
+        return True
+    except FileNotFoundError:
+        return False
+
+
+def shell_install(root=winreg.HKEY_CURRENT_USER, places=VERB_PLACES, state=None):
+    """Adds the right-click entry for folders, folder backgrounds and drives,
+    under the current user's own Classes key only. Notes any parent key it
+    had to create, so uninstall can remove that too."""
+    import json
+    state = state or SHELL_STATE
+    cmd = verb_command()
+    for place in places:
+        existing = _read_default(root, place + "\\" + VERB + "\\command")
+        if existing is not None and "filesearch.py" not in existing:
+            raise RuntimeError(f"{place}\\{VERB} exists and belongs to something else; left alone")
+    created = []
+    if os.path.exists(state):
+        with open(state, encoding="utf-8") as f:
+            created = json.load(f).get("created", [])
+    for place in places:
+        parts = place.split("\\")
+        for i in range(3, len(parts) + 1):  # below Software\Classes
+            sub = "\\".join(parts[:i])
+            if not _exists(root, sub) and sub not in created:
+                created.append(sub)
+    os.makedirs(os.path.dirname(state), exist_ok=True)
+    with open(state, "w", encoding="utf-8") as f:
+        json.dump({"created": created}, f, indent=1)
+    for place in places:
+        with winreg.CreateKeyEx(root, place + "\\" + VERB, 0, winreg.KEY_WRITE) as k:
+            winreg.SetValueEx(k, "", 0, winreg.REG_SZ, "Fast search here")
+            winreg.SetValueEx(k, "Icon", 0, winreg.REG_SZ, ICON)
+        with winreg.CreateKeyEx(root, place + "\\" + VERB + "\\command", 0, winreg.KEY_WRITE) as k:
+            winreg.SetValueEx(k, "", 0, winreg.REG_SZ, cmd)
+    return [place + "\\" + VERB for place in places]
+
+
+def shell_uninstall(root=winreg.HKEY_CURRENT_USER, places=VERB_PLACES, state=None):
+    """Removes exactly the keys shell_install made, and only if they are ours.
+    A parent key install had to create is removed too, if nothing else has
+    been put in it since."""
+    import json
+    state = state or SHELL_STATE
+    removed = _remove_verbs(root, places)
+    if os.path.exists(state):
+        with open(state, encoding="utf-8") as f:
+            created = json.load(f).get("created", [])
+        for sub in sorted(created, key=lambda s: -s.count("\\")):  # deepest first
+            try:
+                with winreg.OpenKey(root, sub) as k:
+                    nsub, nval, _ = winreg.QueryInfoKey(k)
+                if nsub == 0 and nval == 0:
+                    winreg.DeleteKey(root, sub)
+                    removed.append(sub)
+            except OSError:
+                pass
+        os.remove(state)
+    return removed
+
+
+def _remove_verbs(root, places):
+    removed = []
+    for place in places:
+        key = place + "\\" + VERB
+        cmd = _read_default(root, key + "\\command")
+        if cmd is None:
+            try:
+                winreg.OpenKey(root, key).Close()
+            except FileNotFoundError:
+                continue
+        elif "filesearch.py" not in cmd:
+            continue
+        for sub in (key + "\\command", key):
+            try:
+                winreg.DeleteKey(root, sub)
+            except FileNotFoundError:
+                pass
+        removed.append(key)
+    return removed
+
+
+def shell_installed(root=winreg.HKEY_CURRENT_USER, places=VERB_PLACES):
+    return [p for p in places if (_read_default(root, p + "\\" + VERB + "\\command") or "").find("filesearch.py") >= 0]
+
+
+# The keyboard shortcut. A Start menu shortcut with a hotkey is watched by
+# Explorer itself, so nothing of Sonar's has to run in the background for the
+# key to work.
+START_MENU_LNK = os.path.join(os.environ.get("APPDATA", ""), r"Microsoft\Windows\Start Menu\Programs\Sonar.lnk")
+HOTKEY = "Ctrl+Alt+F"
+
+
+def _lnk_is_ours(lnk):
+    with open(lnk, "rb") as f:
+        return "filesearch.py".encode("utf-16-le") in f.read()
+
+
+def shortcut_install(lnk=START_MENU_LNK, hotkey=HOTKEY, folder="C:\\"):
+    """Start menu entry "Sonar" that opens the window for the whole drive,
+    with a keyboard shortcut. Refuses to replace a Sonar.lnk it did not make."""
+    if os.path.exists(lnk) and not _lnk_is_ours(lnk):
+        raise RuntimeError(f"{lnk} exists and belongs to something else; left alone")
+    os.makedirs(os.path.dirname(lnk), exist_ok=True)
+    env = dict(os.environ, SONAR_LNK=lnk, SONAR_EXE=_pythonw(), SONAR_DIR=HERE, SONAR_ICON=ICON + ",0",
+               SONAR_KEY=hotkey.upper(),
+               SONAR_ARGS=subprocess.list2cmdline([os.path.join(HERE, "filesearch.py"), "here", folder]))
+    # WScript.Shell is the plain way to write a .lnk; values go in through the
+    # environment so no path ever has to be quoted into the script.
+    script = ("$s = (New-Object -ComObject WScript.Shell).CreateShortcut($env:SONAR_LNK); "
+              "$s.TargetPath = $env:SONAR_EXE; $s.Arguments = $env:SONAR_ARGS; "
+              "$s.WorkingDirectory = $env:SONAR_DIR; $s.IconLocation = $env:SONAR_ICON; "
+              "$s.Hotkey = $env:SONAR_KEY; $s.Description = 'Find any file or folder by name'; $s.Save()")
+    r = subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script], env=env,
+                       capture_output=True, text=True, creationflags=0x08000000)  # CREATE_NO_WINDOW
+    if r.returncode or not os.path.exists(lnk):
+        raise RuntimeError("could not write the Start menu shortcut: " + (r.stderr or r.stdout).strip())
+    return lnk
+
+
+def shortcut_uninstall(lnk=START_MENU_LNK):
+    if os.path.exists(lnk) and _lnk_is_ours(lnk):
+        os.remove(lnk)
+        return lnk
+    return None
+
+
+def shortcut_installed(lnk=START_MENU_LNK):
+    return os.path.exists(lnk) and _lnk_is_ours(lnk)
+
+
+TASK_NAME = "Sonar file index catch-up"
+CATCH_UP_LOG = os.path.join(rs.DATA_DIR, "files-catch-up.log")
+
+
+def cmd_catch_up(drive):
+    """Apply the change journal to the index and exit. Run every 30 minutes by
+    the optional scheduled task, so the index never falls further behind than
+    the journal reaches back (a few hours on a busy system drive)."""
+    t0 = time.time()
+    con = open_index(drive)
+    if con is None:
+        line = "no index"
+    else:
+        try:
+            st = update(con, drive)
+            line = f"{rs.plural(st['updated'] + st['removed'], 'change')} in {st['seconds']:.2f} s"
+            if st["gap"]:
+                line += f" (gap from {when_text(st['gap']['from'])} to {when_text(st['gap']['to'])})"
+        except Exception as e:
+            line = f"failed: {e}"
+        finally:
+            con.close()
+    lines = []
+    if os.path.exists(CATCH_UP_LOG):
+        with open(CATCH_UP_LOG, encoding="utf-8") as f:
+            lines = f.read().splitlines()[-199:]
+    lines.append(f"{time.strftime('%Y-%m-%d %H:%M', time.localtime(t0))}  {drive}  {line}  peak {peak_mb()} MB")
+    with open(CATCH_UP_LOG, "w", encoding="utf-8") as f:
+        f.write("\n".join(lines) + "\n")
+    return 0
+
+
+def last_catch_up():
+    """The newest catch-up log line as '6 Dec 19:10, 12 changes in 0.20 s', or ''."""
+    if not os.path.exists(CATCH_UP_LOG):
+        return ""
+    with open(CATCH_UP_LOG, encoding="utf-8") as f:
+        lines = f.read().splitlines()
+    if not lines:
+        return ""
+    parts = lines[-1].split("  ")  # when, drive, what happened, peak memory
+    try:
+        when = when_text(time.mktime(time.strptime(parts[0], "%Y-%m-%d %H:%M")))
+    except ValueError:
+        return lines[-1]
+    return f"{when}, {parts[2]}" if len(parts) > 2 else when
+
+
+def _pythonw():
+    w = os.path.join(os.path.dirname(_python_exe()), "pythonw.exe")
+    return w if os.path.exists(w) else _python_exe()
+
+
+def keep_current(action, minutes=30):
+    """on: a scheduled task, as you, every N minutes while you are signed in.
+    No administrator rights, no window, nothing running between runs."""
+    if action == "on":
+        tr = subprocess.list2cmdline([_pythonw(), os.path.join(HERE, "filesearch.py"), "catch-up"])
+        r = subprocess.run(["schtasks", "/Create", "/TN", TASK_NAME, "/SC", "MINUTE", "/MO", str(minutes),
+                            "/TR", tr, "/F"], capture_output=True, text=True)
+    elif action == "off":
+        r = subprocess.run(["schtasks", "/Delete", "/TN", TASK_NAME, "/F"], capture_output=True, text=True)
+    else:
+        r = subprocess.run(["schtasks", "/Query", "/TN", TASK_NAME, "/FO", "LIST"], capture_output=True, text=True)
+    return r.returncode, (r.stdout + r.stderr).strip()
+
+
+def keep_current_is_on():
+    return keep_current("status")[0] == 0
+
+
+def cmd_info(drive):
+    con = open_index(drive)
+    if con is None:
+        print(no_index_text(drive))
+    else:
+        meta = read_meta(con)
+        n = con.execute("SELECT count(*) FROM e").fetchone()[0]
+        links = con.execute("SELECT count(*) FROM x").fetchone()[0]
+        con.close()
+        print(f"Index of {drive} is {os.path.getsize(db_path(drive)) / 1048576:,.0f} MB, in {db_path(drive)}")
+        print(f"  {rs.plural(n, 'file and folder', 'files and folders')}, "
+              f"plus {rs.plural(links, 'extra name')} of hard-linked files")
+        print(f"  built {when_text(float(meta['built']))}, last caught up {when_text(float(meta['updated']))}")
+        gap = index_gap(meta)
+        if gap:
+            print("  " + gap_text(gap))
+    places = shell_installed()
+    if keep_current_is_on():
+        last = last_catch_up()
+        print("Keep current: on, every 30 minutes. " + (f"Last run {last}." if last else "It hasn't run yet."))
+    else:
+        print("Keep current: off. `filesearch keep-current on` catches up every 30 minutes.")
+    names = {VERB_PLACES[0]: "folders", VERB_PLACES[1]: "the inside of folders", VERB_PLACES[2]: "drives"}
+    where = [names.get(p, p) for p in places]
+    print("Right-click entry: " + ("on for " + ", ".join(where[:-1]) + (" and " if len(where) > 1 else "") + where[-1]
+                                   if where else "off. `filesearch shell-install` adds it."))
+    print(f"Keyboard shortcut: {HOTKEY}, from the Start menu entry \"Sonar\"" if shortcut_installed()
+          else "Keyboard shortcut: off. `filesearch shell-install` adds it.")
+    return 0
+
+
+# --------------------------------------------------------------------------
+# For cleanroom: files born during a session, straight from the journal
+# --------------------------------------------------------------------------
+
+def journal_position(drive):
+    """(journal id, next usn) right now. Needs no administrator rights."""
+    h = open_root(drive)
+    try:
+        jid, _first, nxt = query_journal(h)
+        return str(jid), nxt
+    finally:
+        kernel32.CloseHandle(h)
+
+
+def created_between(drive, journal_id, start_usn, t_from, t_to):
+    """Paths of files and folders created between two times (unix seconds),
+    read from the change journal from start_usn on, that still exist.
+    Returns None when the journal no longer covers that span."""
+    h = open_root(drive)
+    try:
+        jid, first, _nxt = query_journal(h)
+        if str(jid) != str(journal_id) or start_usn < first:
+            return None
+        made, gone = set(), set()
+        reader = JournalReader(h, jid, start_usn)
+        for chunk in reader.chunks():
+            for frn, _p, _usn, ts, reason, _a, _n in iter_records(chunk):
+                t = filetime_to_unix(ts)
+                if reason & REASON_CREATE and t_from <= t <= t_to:
+                    made.add(frn)
+                if reason & REASON_DELETE:
+                    gone.add(frn)
+        paths = []
+        for frn in made - gone:
+            p, _err = path_of_id(h, frn)
+            if p:
+                paths.append(p)
+        return sorted(paths, key=str.lower)
+    finally:
+        kernel32.CloseHandle(h)
+
+
+def main(argv=None):
+    try:
+        return _main(argv)
+    except KeyboardInterrupt:
+        print("\nStopped.")
+        return 130
+
+
+def _main(argv=None):
+    # Results are often piped or saved, where Python writes in the ANSI code
+    # page and any other character in a file name would end the program.
+    if getattr(sys.stdout, "reconfigure", None):
+        sys.stdout.reconfigure(errors="replace")
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if len(argv) == 2 and argv[0] == "_build":
+        helper_build(argv[1])
+        return 0
+    commands = {"build", "info", "here", "shell-install", "shell-uninstall", "catch-up", "keep-current"}
+    if argv and argv[0] in commands:
+        p = argparse.ArgumentParser(prog="filesearch " + argv[0], description=COMMAND_HELP.get(argv[0]))
+        if argv[0] == "here":
+            p.add_argument("folder", metavar="FOLDER", help="where to start; the window can widen to the whole drive")
+            p.add_argument("--console", action="store_true", help="a text prompt in the console instead of the window")
+        elif argv[0] in ("build", "info", "catch-up"):
+            p.add_argument("--drive", default="C:", help="the drive (default C:)")
+        elif argv[0] == "keep-current":
+            p.add_argument("action", choices=["on", "off", "status"])
+        a = p.parse_args(argv[1:])
+        if argv[0] == "catch-up":
+            return cmd_catch_up(norm_drive(a.drive))
+        if argv[0] == "keep-current":
+            rc, text = keep_current(a.action)
+            if a.action == "status":
+                print("on" if rc == 0 else "off")
+            elif rc:
+                print(text)
+            elif a.action == "on":
+                print("Keep current is on. The index of C: catches up every 30 minutes while you are signed in.")
+            else:
+                print("Keep current is off.")
+            return 0 if (rc == 0 or a.action == "status") else 1
+        if argv[0] == "build":
+            return cmd_build(norm_drive(a.drive))
+        if argv[0] == "info":
+            return cmd_info(norm_drive(a.drive))
+        if argv[0] == "here":
+            if a.console:
+                return cmd_here(a.folder)
+            import filesearch_window
+            return filesearch_window.run(a.folder)
+        if argv[0] == "shell-install":
+            for k in shell_install():
+                print("added    HKCU\\" + k)
+            print("added    " + shortcut_install())
+            print(f"Press {HOTKEY} anywhere to search the whole drive.")
+            print("Or right-click a folder or a drive and choose \"Fast search here\" "
+                  "(on Windows 11 it is under \"Show more options\").")
+            return 0
+        removed = shell_uninstall()
+        for k in removed:
+            print("removed  HKCU\\" + k)
+        lnk = shortcut_uninstall()
+        if lnk:
+            removed.append(lnk)
+            print("removed  " + lnk)
+        print("Nothing to remove." if not removed else "The right-click entry and the shortcut are gone.")
+        return 0
+    p = argparse.ArgumentParser(prog="filesearch", usage="filesearch [options] WORD...\n       filesearch COMMAND",
+                                description="Find any file or folder on a drive by name, in about 0.01 s.",
+                                epilog=EXAMPLES, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("terms", nargs="*", metavar="WORD",
+                   help="part of a name, any case; * and ? match the whole name, as in Explorer")
+    p.add_argument("--in", dest="in_folder", metavar="FOLDER", help="only inside this folder")
+    p.add_argument("--drive", metavar="D:", help="the drive to search (default: the --in folder's drive, or C:)")
+    p.add_argument("--all", action="store_true", help="names must hold every word, not just one")
+    p.add_argument("--limit", type=int, default=500, metavar="N", help="most results to show (default 500, 0 for all)")
+    p.add_argument("--no-update", action="store_true", help="search the index as it is, without catching up first")
+    p.add_argument("--stats", action="store_true", help="also show the catch-up time and peak memory")
+    a = p.parse_args(argv)
+    if not a.terms:
+        p.print_help()
+        return 0
+    if a.in_folder:
+        a.in_folder = norm_folder(a.in_folder)
+        if not os.path.isdir(a.in_folder):
+            print(f"filesearch: no such folder: {a.in_folder}", file=sys.stderr)
+            return 2
+    try:
+        drive = norm_drive(a.drive or (a.in_folder[:2] if a.in_folder else "C:"))
+        if a.in_folder and norm_drive(a.in_folder[:2]) != drive:
+            raise ValueError(f"--in {a.in_folder} is not on {drive} (leave out --drive, or pick its drive)")
+        problem = drive_problem(drive)
+        if problem:
+            raise ValueError(problem)
+    except ValueError as e:
+        print(f"filesearch: {e}", file=sys.stderr)
+        return 2
+    r = run_search(drive, a.terms, a.in_folder, a.all, a.limit, not a.no_update)
+    if r is None:
+        return 2
+    print_results(r, stats=a.stats)
+    return 0 if r["total"] else 1
+
+
+EXAMPLES = r"""
+examples:
+  filesearch notepad.exe             names holding these letters, anywhere on C:
+  filesearch spandrel esrgan         names holding either word
+  filesearch --all real esrgan       names holding both
+  filesearch *.gguf                  * and ? match the whole name, as in Explorer
+  filesearch --in C:\Tools x         only inside one folder
+
+commands:
+  filesearch build             make the index of C: (once; asks for administrator rights)
+  filesearch here FOLDER       open the search-as-you-type window
+  filesearch info              the index's size and age, and what is switched on
+  filesearch shell-install     add Ctrl+Alt+F and "Fast search here" to the right-click menu
+  filesearch shell-uninstall   remove both again
+  filesearch keep-current on   catch up every 30 minutes (also off, status)
+
+Paths go to stdout and the summary to stderr, so results can be piped or saved.
+"""
+
+COMMAND_HELP = {
+    "build": "Make the index of a drive from its file table. Windows asks for administrator rights once.",
+    "here": "Open the search-as-you-type window for a folder.",
+    "info": "Show the index's size and age, and whether the shortcut, the right-click entry "
+            "and keep-current are on.",
+    "shell-install": "Add the Ctrl+Alt+F shortcut and \"Fast search here\" to the right-click menu, "
+                     "for your account only.",
+    "shell-uninstall": "Remove the shortcut and the right-click entry.",
+    "catch-up": "Apply the change journal to the index and exit (what keep-current runs).",
+    "keep-current": "Catch the index up every 30 minutes while you are signed in, with a scheduled task.",
+}
+
+
+if __name__ == "__main__":
+    sys.exit(main())

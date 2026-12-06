@@ -1,0 +1,114 @@
+# <img src="docs/icon.png" width="40" alt=""> Sonar
+
+Three small Windows tools for finding where things are on a PC, and for putting things back the way they were.
+
+- **regsearch** searches the whole registry for several words in one pass, 15 to 44 times faster than `reg query`. It also snapshots the registry and common folders and compares two snapshots, to show what an install or uninstall really left behind. It never writes to the registry.
+- **cleanroom** runs one command (an installer, a `pip install`) under a kernel trace and records exactly which files and registry entries it changed. It can undo every one of those changes from a shadow copy, then check that nothing was missed.
+- **filesearch** finds any file or folder on a drive by name in about 0.01 s, from an index built off the NTFS file table and kept current by the change journal. It has a search-as-you-type window that opens with Ctrl+Alt+F, follows the Windows light or dark setting and shows the same icons Explorer does, and a "Fast search here" right-click entry.
+
+Plain Python, standard library only. Nothing to install, no service, and nothing running in the background between commands.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/window-dark.png">
+  <img src="docs/window.png" alt="The filesearch window searching C:\Windows for notepad.exe">
+</picture>
+
+## Why
+
+Checking that an uninstall had really cleaned up after itself meant running `reg query /s` once per search term, and each run took about a minute. Finding a file by name meant `dir /s`, which took a minute and a half. The tools grew from there: a faster search first, then a way to see exactly what one install changed, then a way to undo it.
+
+## Quick start
+
+Needs Windows 10 or 11 and Python 3.10 or newer (the tests pass on 3.10, 3.11 and 3.14). Clone the repo, or download the ZIP from the [latest release](https://github.com/moizari/Sonar/releases/latest) and unzip it, then run the tools from its folder or add the folder to `PATH`.
+
+```powershell
+git clone https://github.com/moizari/Sonar.git
+cd Sonar
+
+# registry
+.\regsearch.cmd spandrel esrgan einops         # any of these words, in names and data
+.\regsearch.cmd snap before                    # ... install or uninstall something ...
+.\regsearch.cmd diff before                    # what changed since the snapshot
+
+# record and undo one command (asks for administrator rights)
+.\cleanroom.cmd run -- pip install some-package
+.\cleanroom.cmd show
+.\cleanroom.cmd undo
+
+# files
+.\filesearch.cmd build                         # once; asks for administrator rights
+.\filesearch.cmd notepad.exe
+.\filesearch.cmd here C:\Tools                 # search-as-you-type window
+.\filesearch.cmd shell-install                 # optional: Ctrl+Alt+F and a right-click entry
+```
+
+Run a tool with no arguments, or with `--help`, to see everything it does. Results go to stdout and the summary to stderr, so `.\filesearch.cmd *.gguf > models.txt` saves just the paths. Indexes, snapshots and sessions are kept in `%LOCALAPPDATA%\Sonar`.
+
+## Numbers
+
+Measured on a 6-core Windows 11 desktop: `HKLM\SOFTWARE` held 520,000 keys and 806,000 values, and C: held 1.5 million files and folders.
+
+| Task | Windows' own tool | Sonar |
+|---|---:|---:|
+| Registry search, one term, `HKLM\SOFTWARE` | `reg query /s`: 61.4 s | 4.2 s |
+| Registry search, three terms | `reg query` three times: 183.5 s | 4.2 s (one pass) |
+| Registry search from the saved index | | 0.7 s |
+| Find `notepad.exe` anywhere on C: | `dir /s /b`: 98.8 s | 0.01 s (0.15 s including Python start-up) |
+| Find `python` anywhere on C: (44,827 matches) | | 0.10 s |
+| Build the file index | | about 23 s, once (16.4 s for the names, about 7 s for the full-text index) |
+| Record a test install (27 file and registry changes) | | all 27 recorded exactly, all 27 undone |
+
+Both registry searches found the same 4,011 matches for `python`. Memory when no command is running is 0 MB for all three tools. The scripts in [`bench/`](bench) reproduce the timings.
+
+## How it works
+
+**regsearch** walks the registry in worker processes rather than threads (12 threads were slower than 1, because each registry call is tiny and the threads fight over Python's GIL). An idle worker takes over part of a busy worker's subtree, so one huge key like `HKLM\SOFTWARE\Classes` doesn't hold up the end. Snapshots are SQLite files. A diff folds a new key or folder with everything under it into one line, so a 300-file package reads as one change. [More in docs/regsearch.md](docs/regsearch.md)
+
+**cleanroom** has an elevated helper flush the registry hives, take a Volume Shadow Copy and start an ETW trace of file, registry and process events. Your command then runs as you, inside a job object, so every child process is followed too. Afterwards only events from that process tree are kept, and each touched file and key is compared with the shadow copy, so files that were only read don't count. Undo restores from the shadow copy and only ever touches what is in the record. The trace is read with `ctypes` calls to the Windows trace and TDH APIs, so no .NET or third-party package is involved. [More in docs/cleanroom.md](docs/cleanroom.md)
+
+**filesearch** reads every name on the drive with `FSCTL_QUERY_FILE_LAYOUT`, including every hard link, so `System32\notepad.exe` is found even though its main name is in `WinSxS`. The names go into SQLite with an FTS5 trigram index. Each search first replays the NTFS change journal from where the last one stopped, which needs no administrator rights, so results match the disk as it is now. The window asks the Windows shell for each result's icon on a separate thread, so programs and shortcuts show their own icons and typing never waits. [More in docs/filesearch.md](docs/filesearch.md)
+
+## What it changes on your PC
+
+- **regsearch** only reads the registry. Its snapshots and index are files in `%LOCALAPPDATA%\Sonar`.
+- **filesearch** keeps its index in the same folder. `shell-install` adds the right-click entry (under `HKCU\Software\Classes`) and a Start menu shortcut, for your account only, and `shell-uninstall` removes both. `keep-current on` adds a scheduled task that runs as you, and `keep-current off` removes it.
+- **cleanroom** takes a shadow copy of C: for each session. It uses disk space until `cleanroom undo` or `cleanroom accept` deletes it. Undo touches only what is in the session's record, and first copies anything it removes or overwrites into the session's folder.
+
+To remove Sonar completely, run `filesearch shell-uninstall` and `filesearch keep-current off`, run `cleanroom accept` for any session that `cleanroom list` shows with a shadow copy, then delete the Sonar folder and `%LOCALAPPDATA%\Sonar`.
+
+## Project layout
+
+```
+regsearch.cmd, cleanroom.cmd, filesearch.cmd    launchers
+src/
+  regsearch.py          registry search, snapshots and diff
+  cleanroom.py          record and undo one command
+  etw.py                reads ETW trace files (used by cleanroom)
+  filesearch.py         file index, change journal, right-click entry
+  filesearch_window.py  the search-as-you-type window
+  shellicon.py          the icon Windows shows for a file, as a PNG
+  sonar.ico             icon for the window and the right-click entry
+  fonts/                the window's four fonts, with their licenses
+tests/                  unit tests (none need administrator rights)
+bench/                  timing scripts behind the numbers above
+docs/                   design notes and measurements for each tool
+```
+
+## Tests
+
+```powershell
+python -m unittest discover tests
+```
+
+Most tests run against fakes: a registry held in a dict, file-table and change-journal records built in memory, and a small made-up drive. They cover matching, snapshot diffs, rebuilding key names from trace events, journal replay (renames, moves, deletes, hard links, and a journal that has moved past the index), and searching through the full-text index against a plain scan. A few use the real machine without changing it: they read part of the real registry, read the real change journal, and add and remove a test key under `HKCU\Software\sonar-selftest`. One test fails if `regsearch.py` ever calls a registry function that writes.
+
+## Limits
+
+- Windows only. There is no macOS or Linux version: neither has a registry, and the file index, the recording and the undo are built on NTFS, ETW and Volume Shadow Copy, which only Windows has.
+- File search needs an NTFS drive.
+- cleanroom follows the command's own processes. Work handed to a Windows service, such as an `.msi` install running inside the Windows Installer service, is not in its record. `cleanroom verify --everywhere` and `regsearch diff` show what it misses.
+- The change journal on a busy system drive reaches back only a few hours. If more changes than that happen between two catch-ups, filesearch carries on from the oldest change the journal still holds, and every search names the hours that may be wrong until `filesearch build` fills them. The optional scheduled task (`filesearch keep-current on`) catches up every 30 minutes so this rarely happens.
+
+## License
+
+[MIT](LICENSE). The fonts in `src/fonts`, [Space Grotesk](https://github.com/floriankarsten/space-grotesk), [JetBrains Mono](https://github.com/JetBrains/JetBrainsMono), [Bricolage Grotesque](https://github.com/ateliertriay/bricolage) and [Inter Tight](https://github.com/rsms/inter-tight), are under the SIL Open Font License 1.1, and each one's license text sits next to it.
