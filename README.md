@@ -12,7 +12,7 @@ All-in-one Windows tools to find where things are on a PC, and to put things bac
 
 All three also live in one window, with a tab for each. **Files** searches as you type, on the system drive or any other NTFS drive. **Registry** searches the registry, takes snapshots and compares them, and opens Registry Editor at any key it finds. **Clean room** records a command in a console inside the window, so you can answer its questions there, then lists what it changed and can undo it. The window opens with Ctrl+Alt+F or from a "Fast search here" right-click entry, follows the Windows light or dark setting, and shows the same icons Explorer does. The commands work exactly as they do without it.
 
-Plain Python, standard library only. Nothing to install, no service, and nothing running in the background between commands.
+Plain Python, standard library only. No service, and nothing running in the background between commands.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/window-dark.png">
@@ -23,9 +23,20 @@ Plain Python, standard library only. Nothing to install, no service, and nothing
 
 Checking that an uninstall had really cleaned up after itself meant running `reg query /s` once per search term, and each run took about a minute. Finding a file by name meant `dir /s`, which took a minute and a half. The tools grew from there: a faster search first, then a way to see exactly what one install changed, then a way to undo it.
 
+## Install
+
+1. Download **Source code (zip)** from the [latest release](https://github.com/moizari/Sonar/releases/latest) and unzip it.
+2. Double-click **Setup.cmd**.
+
+Setup copies Sonar to `%LOCALAPPDATA%\Programs\Sonar`, adds it to the Start menu with the shortcut Ctrl+Alt+F, adds "Fast search here" to the right-click menu, lists it in Installed apps and opens it. Everything is for your account only, so it needs no administrator rights. Running Setup.cmd from a newer download updates Sonar in place.
+
+Sonar brings its own Python, so nothing needs to be installed first. Setup downloads the official Python 3.15.2 ZIP from python.org (about 37 MB), uses it only if it matches python.org's checksum, and unpacks it inside Sonar's folder. It is Sonar's alone: it is not added to `PATH` or to Installed apps, and any other Python on the PC is left as it is. On a clean Windows the whole setup took 15 seconds.
+
+To remove Sonar, use Settings, Apps, Installed apps, Sonar, Uninstall, or double-click **Uninstall.cmd**. It closes Sonar if it is open and removes Sonar with the Python inside its folder, its shortcuts, its scheduled task, and its index, snapshots and Clean room recordings. Nothing outside Sonar is touched. If Clean room still keeps a shadow copy of a drive, Windows asks for permission to delete it, once for each recording that kept one.
+
 ## Quick start
 
-Needs Windows 10 or 11 and Python 3.10 or newer (the tests pass on 3.10, 3.11 and 3.14). Clone the repo, or download the ZIP from the [latest release](https://github.com/moizari/Sonar/releases/latest) and unzip it, then run the tools from its folder or add the folder to `PATH`.
+To use the commands without installing, you need Windows 10 or 11 and Python 3.10 or newer (the tests pass on 3.10 to 3.15). Clone the repo, or download the ZIP from the [latest release](https://github.com/moizari/Sonar/releases/latest) and unzip it, then run the tools from its folder or add the folder to `PATH`.
 
 ```powershell
 git clone https://github.com/moizari/Sonar.git
@@ -80,12 +91,13 @@ Both registry searches found the same 4,011 matches for `python`. Memory when no
 - **filesearch** keeps its index in the same folder. `shell-install` adds the right-click entry (under `HKCU\Software\Classes`) and a Start menu shortcut, for your account only, and `shell-uninstall` removes both. `keep-current on` adds a scheduled task that runs as you, and `keep-current off` removes it.
 - **cleanroom** takes a shadow copy of C: for each session. It uses disk space until `cleanroom undo` or `cleanroom accept` deletes it. Undo touches only what is in the session's record, and first copies anything it removes or overwrites into the session's folder.
 
-To remove Sonar completely, run `filesearch shell-uninstall` and `filesearch keep-current off`, run `cleanroom accept` for any session that `cleanroom list` shows with a shadow copy, then delete the Sonar folder and `%LOCALAPPDATA%\Sonar`.
+Uninstall.cmd removes all of it. Without it, to remove Sonar completely, run `filesearch shell-uninstall` and `filesearch keep-current off`, run `cleanroom accept` for any session that `cleanroom list` shows with a shadow copy, then delete the Sonar folder and `%LOCALAPPDATA%\Sonar`.
 
 ## Project layout
 
 ```
 regsearch.cmd, cleanroom.cmd, filesearch.cmd    launchers
+Setup.cmd, Uninstall.cmd                         install Sonar with its own Python, and remove both
 src/
   regsearch.py          registry search, snapshots and diff
   cleanroom.py          record and undo one command
@@ -96,6 +108,7 @@ src/
   cleanroom_window.py   the Clean room tab
   console.py            a console inside the window (ConPTY), for the Clean room tab
   shellicon.py          the icon Windows shows for a file, as a PNG
+  sonar_setup.py        what Setup.cmd and Uninstall.cmd run with Sonar's Python
   sonar.ico             icon for the window and the right-click entry
   fonts/                the window's four fonts, with their licenses
 tests/                  unit tests (none need administrator rights)
