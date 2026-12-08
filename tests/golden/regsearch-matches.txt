@@ -1,0 +1,13 @@
+exit: None
+--- stdout
+DATA  HKCU\Environment  ->  "Path" = C:\a;C:\Tools\Spandrel\bin;C:\b   [spandrel]
+NAME  HKCU\Software\Microsoft\Windows\Run  ->  "SpandrelHelper" = C:\Tools\sh.exe --quiet   [spandrel]
+KEY   HKCU\Software\Spandrel   [spandrel]
+DATA  HKLM\SOFTWARE\Classes\.gguf  ->  (Default) = Spandrel.Model   [spandrel, model]
+--- stderr
+exit: None
+--- stdout
+DATA  HKCU\Environment  ->  "Path" = C:\a;C:\Tools\Spandrel\bin;C:\b
+NAME  HKCU\Software\Microsoft\Windows\Run  ->  "SpandrelHelper" = C:\Tools\sh.exe --quiet
+--- stderr
+... and 2 more. --limit 0 shows them all.

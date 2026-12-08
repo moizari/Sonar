@@ -1,0 +1,33 @@
+exit: 0
+--- stdout
+Saving <DATA>\before.db
+  registry: HKCU
+Done in <N> s, <SIZE>. 1 key skipped (no access).
+--- stderr
+exit: 0
+--- stdout
+<DATA>\before.db
+  taken <TAKEN> (<AGE> ago), <SIZE>
+  registry: HKCU
+  folders: none
+  9 keys, 6 values, 0 files and folders
+--- stderr
+exit: 0
+--- stdout
+Taking a new snapshot to compare with: <DATA>\before-now.db
+Before: <TAKEN>   After: <TAKEN>
+
+REGISTRY   keys added 0, removed 0   |   values added 0, removed 0, changed 0   (plus 0 values inside added keys, 0 inside removed keys)
+
+FILES   added 0, removed 0, changed 0
+
+Compared in <N> s.
+--- stderr
+exit: 2
+--- stdout
+--- stderr
+regsearch: there is no snapshot called nothing-here (<DATA>\nothing-here.db). `regsearch snap nothing-here` makes one.
+exit: 2
+--- stdout
+--- stderr
+regsearch: there is no snapshot called nothing-here (<DATA>\nothing-here.db). `regsearch snap nothing-here` makes one.

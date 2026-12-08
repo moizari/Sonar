@@ -1,0 +1,49 @@
+exit: 0
+--- stdout
+Session 20261207-101500-pip-install-spandrel
+Asking Windows for administrator rights (for the trace and the shadow copy)...
+Making a shadow copy of C: and starting the trace...
+Recording. Running: pip install spandrel
+
+
+The command finished in <N> s (exit code 0). Working out what changed...
+Files: 3 created, 1 changed, 1 deleted.   Registry: 1 key created, 1 value added, 1 value changed.
+  + C:\py\site-packages\spandrel   (+2 inside)
+  ~ C:\Users\alex\AppData\Local\pip\selfcheck.json
+  - C:\Users\alex\AppData\Local\Temp\wheel.lock
+  ~ VALUE HKCU\Environment  ->  "Path"
+  + KEY  HKCU\Software\Spandrel
+  + VALUE HKCU\Software\Spandrel  ->  "Version"
+Can't be undone (1):
+  ! C:\Temp\link: a symlink or junction was removed
+
+Trace: 52,310 events, 1,820 of them from the command's 2 processes. Read in <N> s, compared in <N> s.
+Left out: 2 changes to a key or file the trace could not name (often Windows' own note of which programs ran).
+Next: `cleanroom undo` puts everything back, or `cleanroom accept` keeps it and deletes the shadow copy.
+--- stderr
+--- done.json exit_code=0 root_pid=4321
+exit: 0
+--- stdout
+Note: session 20261207-101500-pip-install-spandrel still holds a shadow copy. Run `cleanroom accept 20261207-101500-pip-install-spandrel` or `cleanroom undo 20261207-101500-pip-install-spandrel` when you are done with it.
+Session 20261207-101500-pip-install-spandrel
+Note: this window is already elevated, so the command also runs as administrator.
+Making a shadow copy of C: and starting the trace...
+Recording. Running: pip install spandrel
+
+
+The command finished in <N> s (exit code 2). Working out what changed...
+Files: 3 created, 1 changed, 1 deleted.   Registry: 1 key created, 1 value added, 1 value changed.
+  + C:\py\site-packages\spandrel   (+2 inside)
+  ~ C:\Users\alex\AppData\Local\pip\selfcheck.json
+  - C:\Users\alex\AppData\Local\Temp\wheel.lock
+  ~ VALUE HKCU\Environment  ->  "Path"
+  + KEY  HKCU\Software\Spandrel
+  + VALUE HKCU\Software\Spandrel  ->  "Version"
+Can't be undone (1):
+  ! C:\Temp\link: a symlink or junction was removed
+
+Trace: 52,310 events, 1,820 of them from the command's 2 processes. Read in <N> s, compared in <N> s.
+Left out: 2 changes to a key or file the trace could not name (often Windows' own note of which programs ran).
+Next: `cleanroom undo` puts everything back, or `cleanroom accept` keeps it and deletes the shadow copy.
+--- stderr
+--- done.json exit_code=2 root_pid=4321

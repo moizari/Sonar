@@ -1,0 +1,46 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.10", "3.11", "3.12", "3.13", "3.14"]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install ruff
+        run: python -m pip install "ruff==0.15.20"
+
+      - name: Lint
+        run: ruff check --line-length 120 src tests bench
+
+      - name: Test
+        shell: bash
+        run: |
+          set -o pipefail
+          python -m unittest discover tests -v 2>&1 | tee test-output.txt
+
+      - name: List failures in the summary
+        if: failure()
+        shell: bash
+        run: |
+          {
+            echo '```'
+            grep -A30 -E '^(FAIL|ERROR):' test-output.txt | head -400
+            tail -4 test-output.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

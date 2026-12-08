@@ -895,9 +895,12 @@ def process_exited(h):
     return kernel32.WaitForSingleObject(h, 0) == 0
 
 
-def wait_for_file(path, helper, what, timeout=600):
+def wait_for_file(path, helper, what, timeout=600, tick=None):
+    """Wait for a helper's result file. tick, if given, runs every 0.1 s meanwhile."""
     t0 = time.time()
     while not os.path.exists(path):
+        if tick:
+            tick()
         if helper is not None and process_exited(helper) and not os.path.exists(path):
             raise RuntimeError(f"The helper stopped while {what}. See {os.path.join(os.path.dirname(path), 'helper.log')}")
         if time.time() - t0 > timeout:
@@ -1084,7 +1087,7 @@ def analyze(sd, cfg, info, shadows, etl):
     etl_mb = round(os.path.getsize(etl) / 1048576, 1)
     return {
         "id": os.path.basename(sd), "command": cfg["command"], "cwd": cfg["cwd"],
-        "started": cfg["started"], "ended": info.get("ended"), "exit_code": info.get("exit_code"),
+        "started": cfg["started"], "ended": info.get("ended"), "ran": info.get("ran"), "exit_code": info.get("exit_code"),
         "aborted": info.get("aborted", False), "state": "recorded", "shadows": shadows, "usn": cfg.get("usn") or {},
         "files": files, "registry": registry, "unsupported": unsupported,
         "trace": {"events": reader.events, "events_in_tree": col.events_in_tree, "lost": reader.lost,
@@ -1452,7 +1455,9 @@ def find_leftovers(session, places=None, everywhere=False, scan_limit=200000):
 # Command line
 # --------------------------------------------------------------------------
 
-def print_changes(session, limit=40):
+def change_rows(session):
+    """What a session changed: a summary line and its rows as (sign, path,
+    tail), in path order, new folders folded into one row each."""
     files, reg = session["files"], session["registry"]
     counts = {}
     for c in files:
@@ -1464,22 +1469,28 @@ def print_changes(session, limit=40):
     for change, n in sorted(rcounts.items()):
         noun, verb = change.split(" ", 1)  # "key created", "value added"
         reg_parts.append(f"{rs.plural(n, noun)} {verb}")
-    print(f"Files: {counts.get('created', 0):,} created, {counts.get('modified', 0):,} changed, "
-          f"{counts.get('deleted', 0):,} deleted.   Registry: {', '.join(reg_parts) or 'no changes'}.")
-    lines = []
+    summary = (f"Files: {counts.get('created', 0):,} created, {counts.get('modified', 0):,} changed, "
+               f"{counts.get('deleted', 0):,} deleted.   Registry: {', '.join(reg_parts) or 'no changes'}.")
+    rows = []
     for kind, sign in (("created", "+"), ("deleted", "-")):
         for p, n in rs.collapse([c["path"] for c in files if c["change"] == kind]):
-            lines.append((p, f"  {sign} {p}" + (f"   (+{n} inside)" if n else "")))
+            rows.append((sign, p, f"   (+{n} inside)" if n else ""))
     for c in files:
         if c["change"] == "modified":
-            lines.append((c["path"], f"  ~ {c['path']}"))
+            rows.append(("~", c["path"], ""))
     for c in reg:
         sign = {"key created": "+ KEY ", "key deleted": "- KEY ", "value added": "+ VALUE",
                 "value deleted": "- VALUE", "value changed": "~ VALUE"}[c["change"]]
-        lines.append((c["key"], f"  {sign} {c['key']}" + (f"  ->  \"{c['value']}\"" if c["value"] is not None else "")))
-    lines.sort(key=lambda x: rs._pathkey(x[0]))
-    for _, line in lines[:limit if limit > 0 else None]:
-        print(line)
+        rows.append((sign, c["key"], f"  ->  \"{c['value']}\"" if c["value"] is not None else ""))
+    rows.sort(key=lambda r: rs._pathkey(r[1]))
+    return summary, rows
+
+
+def print_changes(session, limit=40):
+    summary, lines = change_rows(session)
+    print(summary)
+    for sign, p, tail in lines[:limit if limit > 0 else None]:
+        print(f"  {sign} {p}{tail}")
     if limit > 0 and len(lines) > limit:
         print(f"  ... and {len(lines) - limit:,} more. `cleanroom show --all` lists them all.")
     bad = session.get("unsupported") or []
@@ -1520,73 +1531,133 @@ def cmd_run(args):
         drives = norm_drives(args.drive)
     except ValueError as e:
         raise SystemExit(f"cleanroom: {e}") from None
+    return record(cmd, drives, args.keep_trace, os.getcwd(), CliReport())[0]
+
+
+class CliReport:
+    """How `cleanroom run` tells each step of a recording: printed lines."""
+
+    def session(self, sd):
+        print(f"Session {os.path.basename(sd)}")
+
+    def asking(self, already_admin):
+        if not already_admin:
+            print("Asking Windows for administrator rights (for the trace and the shadow copy)...")
+        else:
+            print("Note: this window is already elevated, so the command also runs as administrator.")
+
+    def cancelled(self, message):
+        print(message)
+
+    def starting(self, drives):
+        print(f"Making a shadow copy of {', '.join(drives)} and starting the trace...", flush=True)
+
+    def recording(self, cmd):
+        print(f"Recording. Running: {subprocess.list2cmdline(cmd)}\n", flush=True)
+
+    def lingering(self, n):
+        print(f"\nThe command is done, but {rs.plural(n, 'process', 'processes')} it started "
+              f"{'is' if n == 1 else 'are'} still running. Recording until "
+              f"{'it ends' if n == 1 else 'they end'} (Ctrl+C stops now)...", flush=True)
+
+    def not_started(self, program, error):
+        print(f"Could not start {program}: {error.strerror or error}.")
+
+    def ended(self, how, rc, seconds):
+        print(f"\n{end_note(how, rc, seconds)} Working out what changed...", flush=True)
+
+    def failed(self, error, sd):
+        print(f"Recording failed: {error}\nDetails: {os.path.join(sd, 'helper.log')}")
+
+    def recorded(self, session):
+        print_changes(session)
+        t = session["trace"]
+        print(f"\nTrace: {t['events']:,} events, {t['events_in_tree']:,} of them from the command's "
+              f"{rs.plural(len(t['processes']), 'process', 'processes')}. Read in {t['seconds_read']} s, "
+              f"compared in {t['seconds_compare']} s.")
+        if t["lost"]:
+            print(f"Warning: Windows dropped {rs.plural(t['lost'], 'trace event or buffer', 'trace events or buffers')}"
+                  ", so the record may miss some changes.")
+        if t.get("unresolved_names"):
+            print(f"Left out: {unresolved_text(t['unresolved_names'])}")
+        print("Next: `cleanroom undo` puts everything back, or `cleanroom accept` keeps it and deletes the shadow copy.")
+
+
+def record(cmd, drives, keep_trace, cwd, report, start=None, stop=None):
+    """Record one command: shadow copy and trace through the elevated helper,
+    then the command itself, told step by step to `report` (CliReport prints
+    them; the window shows them). `start(cmd, sd)` starts the command suspended
+    (start_command by default); `stop()`, polled while it runs, ends it and
+    everything it started. Returns (exit code, session folder or None)."""
+    start = start or start_command
     sd = new_session_dir(cmd)
-    cfg = {"command": cmd, "cwd": os.getcwd(), "drives": drives, "parent_pid": os.getpid(),
-           "started": time.time(), "keep_trace": args.keep_trace, "usn": {}}
+    cfg = {"command": cmd, "cwd": cwd, "drives": drives, "parent_pid": os.getpid(),
+           "started": time.time(), "keep_trace": keep_trace, "usn": {}}
     try:  # where the change journal is now, so verify can read what was created from here on
         import filesearch as fs
         cfg["usn"]["C:"] = list(fs.journal_position("C:"))
     except OSError:
         pass
     write_json(os.path.join(sd, "config.json"), cfg)
-    print(f"Session {os.path.basename(sd)}")
-    if not is_admin():
-        print("Asking Windows for administrator rights (for the trace and the shadow copy)...")
-    else:
-        print("Note: this window is already elevated, so the command also runs as administrator.")
+    report.session(sd)
+    report.asking(is_admin())
     try:
         helper = launch_helper("_record", sd)
     except Cancelled as e:
         shutil.rmtree(sd, ignore_errors=True)
-        print(e)
-        return 1
-    print(f"Making a shadow copy of {', '.join(drives)} and starting the trace...", flush=True)
+        report.cancelled(str(e))
+        return 1, None
+    report.starting(drives)
     wait_for_file(os.path.join(sd, "ready.json"), helper, "starting the trace", timeout=300)
-    print(f"Recording. Running: {subprocess.list2cmdline(cmd)}\n", flush=True)
+    report.recording(cmd)
     job = kernel32.CreateJobObjectW(None, None)
     t0 = time.time()
     root_pid, rc, how = None, None, "finished"
+
+    def stopped():
+        if stop is not None and stop():
+            kernel32.TerminateJobObject(job, 1)
+            return True
+        return False
+
     try:
-        p = start_command(cmd, sd)
+        p = start(cmd, sd)
         root_pid = p.pid
+        write_json(os.path.join(sd, "root.json"), {"root_pid": p.pid})
         kernel32.AssignProcessToJobObject(job, int(p._handle))
         ntdll.NtResumeProcess(int(p._handle))
-        rc = p.wait()
+        if stop is None:
+            rc = p.wait()
+        else:
+            while (rc := p.poll()) is None and not stopped():
+                time.sleep(0.1)
+            if rc is None:
+                how = "stopped"
         shown = False
-        while job_active(job)[0] > 0:
+        while how != "stopped" and job_active(job)[0] > 0:
+            if stopped():
+                how = "stopped"
+                break
             if not shown and time.time() - t0 > 2:
-                n = job_active(job)[0]
-                print(f"\nThe command is done, but {rs.plural(n, 'process', 'processes')} it started "
-                      f"{'is' if n == 1 else 'are'} still running. Recording until "
-                      f"{'it ends' if n == 1 else 'they end'} (Ctrl+C stops now)...", flush=True)
+                report.lingering(job_active(job)[0])
                 shown = True
             time.sleep(0.2)
     except KeyboardInterrupt:
         how = "stopped"
     except OSError as e:  # not found, or not a program Windows can run
         how = "not started"
-        print(f"Could not start {cmd[0]}: {e.strerror or e}.")
+        report.not_started(cmd[0], e)
     finally:
-        write_json(os.path.join(sd, "done.json"), {"exit_code": rc, "root_pid": root_pid, "ended": time.time()})
-    print(f"\n{end_note(how, rc, time.time() - t0)} Working out what changed...", flush=True)
+        write_json(os.path.join(sd, "done.json"), {"exit_code": rc, "root_pid": root_pid, "ended": time.time(),
+                                                   "ran": round(time.time() - t0, 1)})
+    report.ended(how, rc, time.time() - t0)
     wait_for_file(os.path.join(sd, "result.json"), helper, "reading the trace", timeout=3600)
     res = read_json(os.path.join(sd, "result.json"))
     if not res["ok"]:
-        print(f"Recording failed: {res['error']}\nDetails: {os.path.join(sd, 'helper.log')}")
-        return 1
-    session = read_json(os.path.join(sd, "session.json"))
-    print_changes(session)
-    t = session["trace"]
-    print(f"\nTrace: {t['events']:,} events, {t['events_in_tree']:,} of them from the command's "
-          f"{rs.plural(len(t['processes']), 'process', 'processes')}. Read in {t['seconds_read']} s, "
-          f"compared in {t['seconds_compare']} s.")
-    if t["lost"]:
-        print(f"Warning: Windows dropped {rs.plural(t['lost'], 'trace event or buffer', 'trace events or buffers')}"
-              ", so the record may miss some changes.")
-    if t.get("unresolved_names"):
-        print(f"Left out: {unresolved_text(t['unresolved_names'])}")
-    print("Next: `cleanroom undo` puts everything back, or `cleanroom accept` keeps it and deletes the shadow copy.")
-    return 0
+        report.failed(res["error"], sd)
+        return 1, sd
+    report.recorded(read_json(os.path.join(sd, "session.json")))
+    return 0, sd
 
 
 def unresolved_text(n):
@@ -1603,13 +1674,19 @@ def end_note(how, rc, seconds):
     return f"The command finished in {seconds:.1f} s (exit code {rc})."
 
 
-def describe_step(s):
+def step_parts(s):
+    """One undo step as (verb, what, changed since the session, note or None)."""
     what = s.get("path") or s["key"] + (f"  ->  \"{s['value']}\"" if s.get("value") is not None else "")
     verb = {"restore_dir": "recreate folder", "restore_file": "restore", "remove_file": "remove",
             "remove_dir": "remove folder", "restore_key": "recreate key", "restore_value": "restore value",
             "delete_value": "remove value", "delete_key": "remove key"}[s["op"]]
-    warn = "  [!] changed since the session" if s.get("changed_since") else ""
-    note = f"  ({s['note']})" if s.get("note") else ""
+    return verb, what, bool(s.get("changed_since")), s.get("note") or None
+
+
+def describe_step(s):
+    verb, what, changed, note = step_parts(s)
+    warn = "  [!] changed since the session" if changed else ""
+    note = f"  ({note})" if note else ""
     return f"  {verb:<15} {what}{warn}{note}"
 
 
@@ -1647,18 +1724,11 @@ def cmd_undo(args):
         if answer.strip().lower() != "yes":
             print("Nothing done.")
             return 1
-    plan["keep_shadow"] = args.keep_shadow
-    write_json(os.path.join(sd, "undo-plan.json"), plan)
-    for f in ("undo-result.json",):
-        if os.path.exists(os.path.join(sd, f)):
-            os.remove(os.path.join(sd, f))
     try:
-        helper = launch_helper("_undo", sd)
+        res = run_undo(sd, plan, args.keep_shadow)
     except Cancelled as e:
         print(e)
         return 1
-    wait_for_file(os.path.join(sd, "undo-result.json"), helper, "undoing", timeout=3600)
-    res = read_json(os.path.join(sd, "undo-result.json"))
     if res.get("error"):
         print(f"Undo failed: {res['error']}")
         return 1
@@ -1675,16 +1745,45 @@ def cmd_undo(args):
     return cmd_verify(argparse.Namespace(session=session["id"]))
 
 
-def cmd_verify(args):
-    sd, session = find_session(args.session)
-    everywhere = getattr(args, "everywhere", False)
+def run_undo(sd, plan, keep_shadow=False):
+    """Hand an undo plan to the elevated helper and return its result
+    ({"results": [...]} or {"error": ...}). Raises Cancelled on a no."""
+    plan["keep_shadow"] = keep_shadow
+    write_json(os.path.join(sd, "undo-plan.json"), plan)
+    for f in ("undo-result.json",):
+        if os.path.exists(os.path.join(sd, f)):
+            os.remove(os.path.join(sd, f))
+    helper = launch_helper("_undo", sd)
+    wait_for_file(os.path.join(sd, "undo-result.json"), helper, "undoing", timeout=3600)
+    return read_json(os.path.join(sd, "undo-result.json"))
+
+
+def run_accept(sd):
+    """Delete a session's shadow copy through the elevated helper and return
+    its result ({"ok": ...}). Raises Cancelled on a no."""
+    helper = launch_helper("_accept", sd)
+    wait_for_file(os.path.join(sd, "accept-result.json"), helper, "deleting the shadow copy", timeout=300)
+    return read_json(os.path.join(sd, "accept-result.json"))
+
+
+def verify_session(session, everywhere=False):
+    """Check every recorded change is back, then look for leftovers. Returns
+    problems, checked, leftovers, how (journal or walk) and the time each took."""
     t0 = time.time()
     problems, checked, _ = verify(session, places=[])
     t1 = time.time()
     leftovers, how = find_leftovers(session, everywhere=everywhere)
-    t2 = time.time()
+    return {"problems": problems, "checked": checked, "leftovers": leftovers, "how": how,
+            "seconds_check": t1 - t0, "seconds_look": time.time() - t1}
+
+
+def cmd_verify(args):
+    sd, session = find_session(args.session)
+    everywhere = getattr(args, "everywhere", False)
+    v = verify_session(session, everywhere=everywhere)
+    problems, checked, leftovers, how = v["problems"], v["checked"], v["leftovers"], v["how"]
     print(f"Verify session {session['id']} ({session['state']}): {rs.plural(checked, 'recorded change')} checked "
-          f"in {t1 - t0:.1f} s, leftovers looked for in {t2 - t1:.1f} s "
+          f"in {v['seconds_check']:.1f} s, leftovers looked for in {v['seconds_look']:.1f} s "
           f"({'from the change journal' if how == 'journal' else 'by walking the folders'}).")
     if problems:
         print(f"{len(problems)} not back to how they were:")
@@ -1716,12 +1815,10 @@ def cmd_accept(args):
         return 0
     print(f"Keeping the changes of {session['id']} and deleting its shadow copy (needs administrator rights).")
     try:
-        helper = launch_helper("_accept", sd)
+        res = run_accept(sd)
     except Cancelled as e:
         print(e)
         return 1
-    wait_for_file(os.path.join(sd, "accept-result.json"), helper, "deleting the shadow copy", timeout=300)
-    res = read_json(os.path.join(sd, "accept-result.json"))
     print("Done." if res["ok"] else f"Failed: {res['error']}")
     return 0 if res["ok"] else 1
 

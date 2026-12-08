@@ -1,7 +1,9 @@
-"""The search-as-you-type window for filesearch (Sonar), opened by Ctrl+Alt+F,
-by `filesearch here`, and by the right-click entry "Fast search here".
+"""The Sonar window, opened by Ctrl+Alt+F, by `filesearch here`, and by the
+right-click entry "Fast search here". Tabs along the top hold the three
+tools: Files (filesearch, this module), Registry (regsearch_window) and
+Clean room (cleanroom_window). Ctrl+1, Ctrl+2 and Ctrl+3 pick a tab.
 
-Results change as you type. The search runs on its own thread with its own
+In Files, results change as you type. The search runs on its own thread with its own
 connection to the index, so typing never waits for it; when you type again
 before a search ends, that search is stopped and only the newest one counts.
 
@@ -15,7 +17,8 @@ effects" setting is off.
 Keys: Enter shows the selected result in its folder, Ctrl+Enter opens it,
 Up and Down move through results, Ctrl+Shift+C copies the path, Esc clears
 the box (or closes the window when it is already empty). Right-click a
-result for the same choices.
+result for the same choices. "All of C:" opens a menu of the PC's drives
+(Alt+Down does too): any NTFS drive can be searched, once it has an index.
 """
 
 from __future__ import annotations
@@ -81,6 +84,8 @@ SOUNDING_FONTS = {
     "count": (MONO, 12), "status": (MONO, 12), "kbd": (MONO, 11), "hint": (MONO, 12),
     "title": (GROTESK[600], 15), "line": (GROTESK[500], 14), "body": (GROTESK[400], 13),
     "kicker": (GROTESK[700], 11), "button": (GROTESK[600], 13), "glyph": (GLYPHS, 15),
+    "tab": (GROTESK[500], 14), "tab_on": (GROTESK[500], 14), "drive": (GROTESK[700], 16),
+    "term": (MONO, 13), "mono": (MONO, 12),
 }
 BUOY_FONTS = {
     "entry": (BRICOLAGE[400], 20), "name": (BRICOLAGE[400], 15), "hit": (BRICOLAGE[700], 15),
@@ -88,6 +93,8 @@ BUOY_FONTS = {
     "count": (INTER[500], 12), "status": (INTER[400], 12), "kbd": (INTER[600], 11), "hint": (INTER[500], 12),
     "title": (BRICOLAGE[700], 16), "line": (BRICOLAGE[400], 14), "body": (INTER[400], 13),
     "kicker": (INTER[700], 11), "button": (INTER[600], 13), "glyph": (GLYPHS, 15),
+    "tab": (INTER[500], 13), "tab_on": (INTER[600], 13), "drive": (BRICOLAGE[700], 16),
+    "term": (MONO, 13), "mono": (INTER[400], 12),
 }
 
 THEMES = {
@@ -109,6 +116,12 @@ THEMES = {
         "banner_bg": "#07141C", "banner_line": "#6B4A2E", "kicker": "#FFB27A",
         "bar": "#2A4A5A", "ring": "#2A5568", "ring_inner": "#1C3A4A",
         "caption": "#07141C", "caption_text": "#C9D6DC", "border": "#1C3A4A",
+        "add": "#45E0A0", "del": "#FFB27A", "chg": "#7FC4E0", "rule": "#16303D",
+        "tab_line": "#16303D", "tab_text": "#8FA9B5", "tab_text_on": "#E4EEF2", "tab_icon": "#5F8292",
+        "tab_icon_on": "#45E0A0", "menu_bg": "#0D1F2A", "menu_line": "#2A4A5A", "menu_shadow": "#030A0E",
+        "term_bg": "#0B1C26", "term_line": "#1C3A4A", "term_text": "#C9D6DC",
+        "ansi": ["#3A5664", "#FF7A7A", "#45E0A0", "#FFD27A", "#7FC4E0", "#D3A6FF", "#6FE3E3", "#C9D6DC",
+                 "#5F8292", "#FF9A9A", "#7DF0BE", "#FFE29A", "#A6D8EE", "#E2C4FF", "#9AF0F0", "#F2F8FA"],
     },
     "light": {  # Buoy: a pale sea, an orange and white buoy
         "name": "Buoy", "dark": False, "fonts": BUOY_FONTS,
@@ -127,7 +140,13 @@ THEMES = {
         "button": "#C2410C", "button_text": "#FFFFFF", "warn": "#C2410C", "warn_button": "chunky",
         "banner_bg": "#FFF3EC", "banner_line": "#F2B393", "kicker": "#A3360A",
         "bar": "#C9D8E2", "ripple": "#7FA7C0", "ripple_far": "#C7DAE6", "wave": "#9DBBCD",
-        "caption": "#F4F8FB", "caption_text": "#1B2B36", "border": "#BCCCD8",
+        "caption": "#F4F8FB", "caption_text": "#1B2B36", "border": "#BCCCD8", "ring": "#C9D8E2",
+        "add": "#0E2A3B", "del": "#C2410C", "chg": "#4E6676", "rule": "#E3ECF2",
+        "tab_line": None, "tab_text": "#4E6676", "tab_text_on": "#0E2A3B", "tab_icon": "#7C95A6",
+        "tab_icon_on": "#FF5A1F", "menu_bg": "#FFFFFF", "menu_line": "#C9D8E2", "menu_shadow": "#C3CFD7",
+        "term_bg": "#FFFFFF", "term_line": "#D3DFE7", "term_text": "#0E2A3B",
+        "ansi": ["#0E2A3B", "#C0392B", "#1E7B52", "#8A5A00", "#1F5F8B", "#7B3FA0", "#13777A", "#4E6676",
+                 "#7C95A6", "#C2410C", "#23935F", "#A3360A", "#2A6FA0", "#8E4DB8", "#178A8E", "#0E2A3B"],
     },
 }
 
@@ -318,6 +337,74 @@ def keycap(c, x, cy, text, font, th, s, bg, anchor="w", tags=()):
     return w
 
 
+def draw_field(c, x1, y1, x2, y2, th, s, tags=()):
+    """A search field's box: the light theme's has an orange edge and a
+    shadow, the dark one's a thin line."""
+    line = th["field_line_w"] * s
+    if th["field_shadow"]:
+        rounded(c, x1, y1 + 2 * s, x2, y2 + 2 * s, 12 * s, fill=th["field_shadow"], outline="", tags=tags)
+    rounded(c, x1, y1, x2, y2, 12 * s, fill=th["field_line"], outline="", tags=tags)
+    rounded(c, x1 + line, y1 + line, x2 - line, y2 - line, 12 * s - line, fill=th["field"], outline="", tags=tags)
+
+
+def draw_segments(c, x, cy, items, th, s, fonts, h=28, tags=()):
+    """A row of choices in a track, the chosen one raised: items are (tag,
+    text, on). Each part is tagged with its own tag. Returns where it ends."""
+    on_font, off_font = fonts["ui_on"], fonts["ui"]
+    h, pad = h * s, 3 * s
+    widths = [on_font.measure(text) + 24 * s for _, text, _ in items]   # the same width on or off
+    end = x + 2 * pad + sum(widths) + 2 * s * (len(items) - 1)
+    rounded(c, x, cy - h / 2 - pad, end, cy + h / 2 + pad, 10 * s, fill=th["track"],
+            outline=th["track_line"] or "", tags=tags)
+    bx = x + pad
+    for (tag, text, on), bw in zip(items, widths):
+        t = tuple(tags) + (tag,)
+        if on:
+            if th["pill_shadow"]:
+                rounded(c, bx, cy - h / 2 + s, bx + bw, cy + h / 2 + s, 7 * s, fill=th["pill_shadow"], outline="",
+                        tags=t)
+            rounded(c, bx, cy - h / 2, bx + bw, cy + h / 2, 7 * s, fill=th["pill"], outline="", tags=t)
+        else:  # filled, so a click anywhere on it counts
+            c.create_rectangle(bx, cy - h / 2, bx + bw, cy + h / 2, fill=th["track"], outline="", tags=t)
+        c.create_text(bx + bw / 2, cy, text=text, font=on_font if on else off_font,
+                      fill=th["text"] if on else th["sub"], tags=t)
+        bx += bw + 2 * s
+    return end
+
+
+def draw_check(c, x, cy, text, on, th, s, font, tags=()):
+    """An on/off box with its words, in a rounded outline. Returns where it ends."""
+    h, box = th["toggle_h"] * s, 14 * s
+    end = x + 12 * s + box + 8 * s + font.measure(text) + 12 * s
+    rounded(c, x, cy - h / 2, end, cy + h / 2, 10 * s, fill=th["toggle_bg"], outline=th["toggle_line"], tags=tags)
+    bx = x + 12 * s
+    if on:
+        rounded(c, bx, cy - box / 2, bx + box, cy + box / 2, 3 * s, fill=th["box_on"], outline="", tags=tags)
+        c.create_line(bx + 3.5 * s, cy + 0.5 * s, bx + 6 * s, cy + 3 * s, bx + 10.5 * s, cy - 2.5 * s,
+                      fill=th["box_check"], width=max(1, 2 * s), capstyle="round", joinstyle="round", tags=tags)
+    else:
+        rounded(c, bx, cy - box / 2, bx + box, cy + box / 2, 3 * s, fill=th["toggle_bg"], outline=th["box_line"],
+                width=max(1, round(1.5 * s)), tags=tags)
+    c.create_text(bx + box + 8 * s, cy, anchor="w", text=text, font=font, fill=th["text"] if on else th["sub"],
+                  tags=tags)
+    return end
+
+
+def draw_button(c, x1, cy, label, th, s, font, filled=True, tags=(), h=34, anchor="w"):
+    """A button: filled in the main colour, or outlined. Returns its width."""
+    w, h = font.measure(label) + 28 * s, h * s
+    if anchor == "e":
+        x1 -= w
+    if filled:
+        rounded(c, x1, cy - h / 2, x1 + w, cy + h / 2, 9 * s, fill=th["button"], outline="", tags=tags)
+        c.create_text(x1 + w / 2, cy, text=label, font=font, fill=th["button_text"], tags=tags)
+    else:
+        rounded(c, x1, cy - h / 2, x1 + w, cy + h / 2, 9 * s, fill=th["kbd_bg"] or th["list_bg"],
+                outline=th["kbd_line"], width=max(1, s), tags=tags)
+        c.create_text(x1 + w / 2, cy, text=label, font=font, fill=th["text"], tags=tags)
+    return w
+
+
 def sonar_mark(c, x, y, size, dot, arcs, tags=()):
     """Sonar's mark, a dot sending out two arcs, in the size x size box at (x, y)."""
     k = size / 22
@@ -401,6 +488,17 @@ def draw_buoy(c, cx, top, t, th, s, moving):
     for x in range(40, 161, 3):
         wave += [ox + x * s, oy + (88 - 2 * math.sin(2 * math.pi * (x - 40) / 30 - w)) * s]
     c.create_line(*wave, fill=navy, width=2.5 * s, capstyle="round", smooth=True)
+
+
+def draw_drive(c, cx, top, th, s, dot):
+    """A drive, for a drive with no index (its light in the accent colour)
+    or one Sonar can't search (its light out). Drawn in an 84 x 60 box."""
+    ox = cx - 42 * s
+    rounded(c, ox + 6 * s, top + 14 * s, ox + 78 * s, top + 48 * s, 7 * s, fill="", outline=th["ring"],
+            width=2 * s)
+    c.create_line(ox + 16 * s, top + 38 * s, ox + 44 * s, top + 38 * s, fill=th["ring"], width=2 * s,
+                  capstyle="round")
+    c.create_oval(ox + 60.5 * s, top + 34.5 * s, ox + 67.5 * s, top + 41.5 * s, fill=dot, outline="")
 
 
 def draw_waves(c, cx, top, t, th, s, moving):
@@ -602,7 +700,9 @@ class ResultList(tk.Canvas):
         self._restart()
 
     def show_state(self, state, title="", body="", action_label=None, action=None):
-        """state is loading, start, nothing or error; action_label and action make a button."""
+        """state is loading, start, nothing, error, noindex (a drive with no
+        index yet) or blocked (a drive Sonar can't search); action_label and
+        action make a button."""
         if state != self.state:
             self.t0 = time.monotonic()
         self.items, self.sel, self.hover, self.top = [], -1, -1, 0
@@ -723,39 +823,47 @@ class ResultList(tk.Canvas):
         if self.state != "results":
             self._draw_state(w, h)
             return
-        th, s, f, rh = self.th, self.s, self.fonts, self.row_h
+        th, s, rh = self.th, self.s, self.row_h
         over = self._total() > h
         right = w - (12 * s if over else 0)
-        pad = th["row_pad"] * s
-        icon_x, text_x = pad + 12 * s, pad + 36 * s
         for i in range(max(0, self.top // rh), min(len(self.items), (self.top + h) // rh + 1)):
-            path, is_dir = self.items[i]
             y = i * rh - self.top
-            cy, sel = y + rh / 2, i == self.sel
-            if sel or i == self.hover:
+            sel = i == self.sel
+            if (sel or i == self.hover) and self.selectable(i):
                 rounded(self, 0, y + 1, right, y + rh - 1, th["row_r"] * s,
                         fill=th["sel"] if sel else th["hover"], outline="")
-            img = self.icons.get(path, is_dir) if self.icons else None
-            if img:
-                self.create_image(icon_x, cy, image=img)
-            else:  # until Windows hands over the real icon, or if it has none
-                self.create_text(icon_x, cy, text="\ue8b7" if is_dir else "\ue8a5", font=f["glyph"],
-                                 fill=th["glyph"])
-            folder, name = path.rsplit("\\", 1)
-            end = self._hint(right - pad, cy, text_x) if sel else right - pad
-            room = max(10, end - text_x)
-            self._draw_name(text_x, cy - 8.5 * s, name, room, th["text_sel"] if sel else th["text"])
-            self.create_text(text_x, cy + 10 * s, anchor="w", text=fit(folder + "\\", f["path"], room),
-                             font=f["path"], fill=th["sub_sel"] if sel else th["sub"])
+            self.draw_row(i, y, right, sel)
         if over:
             y, size = self._bar(h)
             rounded(self, w - 6 * s, y + 2 * s, w - 2 * s, y + size - 2 * s, 2 * s, fill=th["bar"], outline="")
 
-    def _hint(self, end, cy, text_x):
-        """'Show in folder' and the Enter key at the right of the selected row,
-        when there is room for them. Returns where the name must stop."""
+    def selectable(self, i):
+        """Whether row i lights up when chosen or under the mouse."""
+        return True
+
+    def draw_row(self, i, y, right, sel):
+        """Row i, its top at y, up to right: a file's icon, its name and its folder."""
+        th, s, f, rh = self.th, self.s, self.fonts, self.row_h
+        pad = th["row_pad"] * s
+        icon_x, text_x = pad + 12 * s, pad + 36 * s
+        path, is_dir = self.items[i]
+        cy = y + rh / 2
+        img = self.icons.get(path, is_dir) if self.icons else None
+        if img:
+            self.create_image(icon_x, cy, image=img)
+        else:  # until Windows hands over the real icon, or if it has none
+            self.create_text(icon_x, cy, text="\ue8b7" if is_dir else "\ue8a5", font=f["glyph"], fill=th["glyph"])
+        folder, name = path.rsplit("\\", 1)
+        end = self._hint(right - pad, cy, text_x) if sel else right - pad
+        room = max(10, end - text_x)
+        self._draw_name(text_x, cy - 8.5 * s, name, room, th["text_sel"] if sel else th["text"])
+        self.create_text(text_x, cy + 10 * s, anchor="w", text=fit(folder + "\\", f["path"], room),
+                         font=f["path"], fill=th["sub_sel"] if sel else th["sub"])
+
+    def _hint(self, end, cy, text_x, label="Show in folder"):
+        """The label and the Enter key at the right of the selected row, when
+        there is room for them. Returns where the name must stop."""
         th, s, f = self.th, self.s, self.fonts
-        label = "Show in folder"
         width = f["hint"].measure(label) + 6 * s + key_width(f["kbd"], "Enter", s)
         if end - width - text_x < 200 * s:
             return end
@@ -799,6 +907,9 @@ class ResultList(tk.Canvas):
             if dark:
                 return 66, lambda cx, top, t, m: draw_sweep(self, cx, top + 33 * s, t, th, s, m)
             return 32, lambda cx, top, t, m: draw_waves(self, cx, top, t, th, s, m)
+        if self.state in ("noindex", "blocked"):
+            dot = th["accent"] if self.state == "noindex" else th["ring"]
+            return 60, lambda cx, top, t, m: draw_drive(self, cx, top, th, s, dot)
         if self.state == "start":
             logo = self.app.logo_big
             if logo:
@@ -875,7 +986,7 @@ class Header(tk.Canvas):
 
     def __init__(self, app):
         th, s = app.th, app.s
-        super().__init__(app.root, bg=th["page"], height=int(120 * s), highlightthickness=0, bd=0)
+        super().__init__(app.files, bg=th["page"], height=int(120 * s), highlightthickness=0, bd=0)
         self.app, self.counts, self.options_end, self.width = app, ("", ""), 0, 0
         self.entry = tk.Entry(self, textvariable=app.query, font=app.fonts["entry"], bd=0, relief="flat",
                               highlightthickness=0, bg=th["field"], fg=th["text"], insertbackground=th["cursor"],
@@ -885,7 +996,7 @@ class Header(tk.Canvas):
         self.count = tk.Label(self, font=app.fonts["count"], bg=th["page"], fg=th["sub"], bd=0, padx=0, pady=0)
         self.count_id = self.create_window(0, 0, window=self.count, anchor="e")
         self.bind("<Configure>", lambda e: self.draw())
-        for tag, fn in (("all", lambda: app.set_scope(False)), ("here", lambda: app.set_scope(True)),
+        for tag, fn in (("all", app.all_pressed), ("drives", app.open_drives), ("here", lambda: app.set_scope(True)),
                         ("every", app.toggle_all_words), ("field", self.entry.focus_set)):
             self.tag_bind(tag, "<Button-1>", lambda e, fn=fn: fn())
             if tag != "field":
@@ -916,12 +1027,8 @@ class Header(tk.Canvas):
         app, th, s = self.app, self.app.th, self.app.s
         P = 20 * s
         y1, y2 = 8 * s, 60 * s
-        cy, line, field = (y1 + y2) / 2, th["field_line_w"] * s, ("art", "field")
-        if th["field_shadow"]:
-            rounded(self, P, y1 + 2 * s, w - P, y2 + 2 * s, 12 * s, fill=th["field_shadow"], outline="", tags="art")
-        rounded(self, P, y1, w - P, y2, 12 * s, fill=th["field_line"], outline="", tags=field)
-        rounded(self, P + line, y1 + line, w - P - line, y2 - line, 12 * s - line, fill=th["field"], outline="",
-                tags=field)
+        cy, field = (y1 + y2) / 2, ("art", "field")
+        draw_field(self, P, y1, w - P, y2, th, s, tags=field)
         if app.logo_small:
             self.create_image(P + 27 * s, cy, image=app.logo_small, tags=field + ("logo",))
         else:
@@ -931,20 +1038,25 @@ class Header(tk.Canvas):
         self.coords(self.entry_id, x1, cy)
         self.itemconfigure(self.entry_id, width=max(20, int(x2 - x1)),
                            height=app.fonts["entry"].metrics("linespace") + int(4 * s))
-        x = self._scope(P, 90 * s) + 8 * s if app.scope_shown else P
+        x = self._scope(P, 90 * s) + 8 * s
         self.options_end = self._every(x, 90 * s)
         self.coords(self.count_id, w - P, 90 * s)
         self._fit_count()
 
     def _scope(self, x, cy):
-        """Where to search: [All of C:] [Only C:\\Windows]. Returns where it ends."""
+        """Where to search: [All of C: v] [Only C:\\Windows]. The first opens
+        the drive menu from its arrow (or when it is already chosen); the
+        second is there when the window was opened on a folder of this drive.
+        Returns where it ends."""
         app, th, s = self.app, self.app.th, self.app.s
         on_font, off_font = app.fonts["ui_on"], app.fonts["ui"]
-        segments = [("all", f"All of {app.drive}", not app.only_here.on),
-                    ("here", "Only " + fit(app.folder, on_font, 260 * s), app.only_here.on)]
-        widths = [on_font.measure(text) + 24 * s for _, text, _ in segments]  # the same width on or off
+        segments = [("all", f"All of {app.drive}", not app.only_here.on)]
+        if app.here_shown():
+            segments.append(("here", "Only " + fit(app.folder, on_font, 260 * s), app.only_here.on))
+        icon, arrow = 14 * s + 7 * s, 7 * s + 10 * s   # the drive in front of "All of", the arrow after it
+        widths = [on_font.measure(text) + 24 * s + (icon + arrow if tag == "all" else 0) for tag, text, _ in segments]
         h, pad = 28 * s, 3 * s
-        end = x + 2 * pad + sum(widths) + 2 * s
+        end = x + 2 * pad + sum(widths) + 2 * s * (len(segments) - 1)
         rounded(self, x, cy - h / 2 - pad, end, cy + h / 2 + pad, 10 * s, fill=th["track"],
                 outline=th["track_line"] or "", tags="art")
         bx = x + pad
@@ -957,76 +1069,217 @@ class Header(tk.Canvas):
                 rounded(self, bx, cy - h / 2, bx + bw, cy + h / 2, 7 * s, fill=th["pill"], outline="", tags=tags)
             else:  # filled, so a click anywhere on it counts
                 self.create_rectangle(bx, cy - h / 2, bx + bw, cy + h / 2, fill=th["track"], outline="", tags=tags)
-            self.create_text(bx + bw / 2, cy, text=text, font=on_font if on else off_font,
-                             fill=th["text"] if on else th["sub"], tags=tags)
+            colour = th["text"] if on else th["sub"]
+            if tag == "all":
+                ix = bx + 12 * s   # a small drive: a rounded box with its light
+                rounded(self, ix + 1.5 * s, cy - 4 * s, ix + 14.5 * s, cy + 4 * s, 2 * s, fill="", outline=colour,
+                        width=max(1, 1.5 * s), tags=tags)
+                self.create_oval(ix + 10.5 * s, cy - s, ix + 12.5 * s, cy + s, fill=colour, outline="", tags=tags)
+                self.create_text(ix + icon, cy, anchor="w", text=text, font=on_font if on else off_font,
+                                 fill=colour, tags=tags)
+                ax = bx + bw - 10 * s - 10 * s   # the arrow, its own target: it always opens the menu
+                fill = th["pill"] if on else th["track"]
+                self.create_rectangle(ax - 4 * s, cy - h / 2 + 2 * s, ax + 14 * s, cy + h / 2 - 2 * s, fill=fill,
+                                      outline="", tags=("art", "drives"))
+                self.create_line(ax + 2 * s, cy - 1.5 * s, ax + 5 * s, cy + 1.5 * s, ax + 8 * s, cy - 1.5 * s,
+                                 fill=colour, width=max(1, 1.5 * s), capstyle="round", joinstyle="round",
+                                 tags=("art", "drives"))
+            else:
+                self.create_text(bx + bw / 2, cy, text=text, font=on_font if on else off_font,
+                                 fill=colour, tags=tags)
             bx += bw + 2 * s
         return end
 
     def _every(self, x, cy):
         """The "Every word must match" box. Returns where it ends."""
-        app, th, s = self.app, self.app.th, self.app.s
-        on, font = app.all_words.on, app.fonts["ui"]
-        text, h, box, tags = "Every word must match", th["toggle_h"] * s, 14 * s, ("art", "every")
-        end = x + 12 * s + box + 8 * s + font.measure(text) + 12 * s
-        rounded(self, x, cy - h / 2, end, cy + h / 2, 10 * s, fill=th["toggle_bg"], outline=th["toggle_line"],
-                tags=tags)
-        bx = x + 12 * s
-        if on:
-            rounded(self, bx, cy - box / 2, bx + box, cy + box / 2, 3 * s, fill=th["box_on"], outline="", tags=tags)
-            self.create_line(bx + 3.5 * s, cy + 0.5 * s, bx + 6 * s, cy + 3 * s, bx + 10.5 * s, cy - 2.5 * s,
-                             fill=th["box_check"], width=max(1, 2 * s), capstyle="round", joinstyle="round",
-                             tags=tags)
-        else:
-            rounded(self, bx, cy - box / 2, bx + box, cy + box / 2, 3 * s, fill=th["toggle_bg"],
-                    outline=th["box_line"], width=max(1, round(1.5 * s)), tags=tags)
-        self.create_text(bx + box + 8 * s, cy, anchor="w", text=text, font=font,
-                         fill=th["text"] if on else th["sub"], tags=tags)
-        return end
+        app = self.app
+        return draw_check(self, x, cy, "Every word must match", app.all_words.on, app.th, app.s, app.fonts["ui"],
+                          tags=("art", "every"))
+
+
+# Where each step of a build sits on the progress bar. Reading the file table
+# fills most of it, counted file by file. Making the names searchable and
+# catching up report no count, so the bar creeps toward their end instead.
+BUILD_STEPS = {"approve": (0.0, 0.0), "reading": (0.02, 0.70), "indexing": (0.70, 0.95),
+               "catching_up": (0.95, 0.99), "done": (1.0, 1.0)}
+
+
+def build_fraction(step, done, total, seconds):
+    """How full the bar is: step and its count, seconds since the step began."""
+    lo, hi = BUILD_STEPS.get(step, (0.0, 0.0))
+    if step == "reading":
+        return lo + (hi - lo) * (min(1.0, done / total) if total else 0.0)
+    if step in ("indexing", "catching_up"):
+        return lo + (hi - lo) * (1 - math.exp(-seconds / (6 if step == "indexing" else 2)))
+    return lo
 
 
 class Banner(tk.Canvas):
     """The strip over the results when recent changes may be missing from the
-    index, with the one thing that fixes it: a rebuild."""
+    index, with the one thing that fixes it: a rebuild. While the index builds
+    the button becomes a bar that fills as the build goes, then says Done."""
 
     def __init__(self, app):
-        super().__init__(app.root, bg=app.th["page"], height=1, highlightthickness=0, bd=0)
-        self.app, self.shown, self.pressed = app, False, False
+        super().__init__(app.files, bg=app.th["page"], height=1, highlightthickness=0, bd=0)
+        self.app, self.shown, self.pressed, self.hover = app, False, False, False
         self.kicker, self.text, self.sub, self.action_label = "", "", "", None
+        self.mode = "note"  # note (a button), busy (a filling bar) or done
+        self.step, self.done_n, self.total, self.rough, self.step_t0, self.t0 = "approve", 0, 0, False, 0.0, 0.0
+        self.frac, self.anim_id, self.hide_id, self.rebuilding = 0.0, None, None, True
+        self.button_box = None  # (x1, y1, x2, y2) of the button while there is one to press
         self.bind("<Configure>", lambda e: self.draw())
-        self.tag_bind("button", "<ButtonPress-1>", self._press)
-        self.tag_bind("button", "<ButtonRelease-1>", self._release)
-        self.tag_bind("button", "<Enter>", lambda e: self.configure(cursor="hand2"))
-        self.tag_bind("button", "<Leave>", lambda e: self.configure(cursor=""))
+        # Bound on the canvas, not on the button's shapes: pressing redraws
+        # the button, and Tk sends the release to the shape the press went to,
+        # which by then is gone. So the pointer is tested against the box.
+        self.bind("<ButtonPress-1>", self._press)
+        self.bind("<ButtonRelease-1>", self._release)
+        self.bind("<Motion>", lambda e: self._set_hover(self._on_button(e)))
+        self.bind("<Leave>", lambda e: self._set_hover(False))
 
     def show(self, kicker, text, sub, action_label):
+        self._cancel()
+        self.mode, self.pressed = "note", False
         self.kicker, self.text, self.sub, self.action_label = kicker, text, sub, action_label
+        self._pack()
+        self.draw()
+
+    def start_build(self, rebuilding=True):
+        """The build has begun: from here the button is a progress bar."""
+        self._cancel()
+        self.mode, self.pressed, self.hover, self.rebuilding = "busy", False, False, rebuilding
+        self.frac, self.t0 = 0.0, time.monotonic()
+        self.configure(cursor="")
+        self._pack()
+        self.set_step("approve")
+
+    def set_step(self, step, done=0, total=0, rough=False):
+        """How the build goes, from cmd_build's progress (see fs.cmd_build)."""
+        if self.mode == "note":
+            return  # the build was given up on, or the banner moved on
+        if step != self.step:
+            self.step_t0 = time.monotonic()
+        self.step, self.done_n, self.total, self.rough = step, done, total or self.total, rough
+        if step == "done":
+            self.mode = "done"
+        self._words()
+        self.draw()
+        self._animate()
+
+    def target(self):
+        return build_fraction(self.step, self.done_n, self.total, time.monotonic() - self.step_t0)
+
+    def _words(self):
+        drive, n = self.app.drive, f"{self.done_n:,}"
+        self.kicker = "REBUILDING" if self.rebuilding else "BUILDING"
+        self.sub = ""
+        if self.step == "approve":
+            self.text = "Approve the Windows prompt to start."
+            self.sub = f"Sonar needs to read the file table of {drive}."
+        elif self.step == "reading":
+            self.text = f"Reading the file table of {drive}"
+            if self.total and not self.rough and self.done_n <= self.total:
+                self.sub = f"{n} of about {self.total:,} files and folders"
+            else:
+                self.sub = f"{n} files and folders so far"
+        elif self.step == "indexing":
+            self.text = "Making every name searchable"
+            self.sub = f"{n} files and folders read"
+        elif self.step == "catching_up":
+            self.text = "Catching up on changes made meanwhile"
+            self.sub = "Search is back in a moment."
+        elif self.step == "done":
+            self.kicker = "REBUILT" if self.rebuilding else "BUILT"
+            self.text = "The index is whole again." if self.rebuilding else "The index is ready."
+            self.sub = f"{n} files and folders in {time.monotonic() - self.t0:.0f} s."
+
+    def hide(self):
+        """A finished build stays on show for a moment, so the full bar is seen."""
+        if self.mode == "done" and self.shown:
+            if not self.hide_id:
+                self.hide_id = self.after(2500, self._hide_now)
+            return
+        self._hide_now()
+
+    def _hide_now(self):
+        self._cancel()
+        self.mode, self.pressed, self.hover = "note", False, False
+        if self.shown:
+            self.shown = False
+            self.pack_forget()
+
+    def _pack(self):
         if not self.shown:
             self.shown = True
             s = self.app.s
             self.pack(fill="x", padx=int(20 * s), pady=(0, int(12 * s)), before=self.app.listwrap)
-        self.draw()
 
-    def hide(self):
-        if self.shown:
-            self.shown, self.pressed = False, False
-            self.pack_forget()
+    def _cancel(self):
+        for job in (self.anim_id, self.hide_id):
+            if job:
+                self.after_cancel(job)
+        self.anim_id = self.hide_id = None
+
+    # motion: the bar eases toward where the build is, about 30 frames a second
+    def _animate(self):
+        if not self.app.list.motion:
+            self.frac = self.target()
+            self.draw()
+        elif not self.anim_id:
+            self.anim_id = self.after(FRAME_MS, self._frame)
+
+    def _frame(self):
+        self.anim_id = None
+        if self.mode == "note" or not self.shown:
+            return
+        goal = self.target()
+        self.frac += (goal - self.frac) * 0.12
+        if abs(goal - self.frac) < 0.001:
+            self.frac = goal
+        if self.app.root.state() != "iconic":
+            self.draw()
+        if self.mode == "busy" or self.frac < 1.0:
+            self.anim_id = self.after(FRAME_MS, self._frame)
 
     def action(self):
         self.app.rebuild()
 
+    def _on_button(self, e):
+        b = self.button_box
+        return bool(b and self.mode == "note" and b[0] <= e.x <= b[2] and b[1] <= e.y <= b[3])
+
+    def _set_hover(self, on):
+        on = on and self.mode == "note"
+        self.configure(cursor="hand2" if on else "")
+        if on != self.hover:
+            self.hover = on
+            self.draw()
+
     def _press(self, e):
-        self.pressed = True
-        self.draw()
+        if self._on_button(e):
+            self.pressed = True
+            self.draw()
 
     def _release(self, e):
+        """Let go over the button to act; anywhere else takes the press back."""
         if self.pressed:
             self.pressed = False
-            self.configure(cursor="")
-            self.action()
+            if self._on_button(e):
+                self.configure(cursor="")
+                self.action()
+            else:
+                self._set_hover(False)
+                self.draw()
 
     def draw(self):
         w = self.winfo_width()
         self.paint(w if w > 1 else max(300, self.app.root.winfo_width() - int(40 * self.app.s)))
+
+    def bar_label(self):
+        if self.mode == "done":
+            return "Done"
+        if self.step == "approve":
+            return "Waiting"
+        return f"{min(99, int(self.frac * 100))}%"
 
     def paint(self, w):
         """Draw at w pixels wide: draw() passes the canvas's own width."""
@@ -1035,31 +1288,74 @@ class Banner(tk.Canvas):
             return
         th, s, f = self.app.th, self.app.s, self.app.fonts
         pad, bf = 16 * s, f["button"]
-        bw, bh = bf.measure(self.action_label) + 28 * s, 36 * s
+        bw, bh = max(bf.measure("Rebuild index"), bf.measure(self.action_label or "")) + 28 * s, 36 * s
         room = max(120 * s, w - 2 * pad - bw - 24 * s)
         y = 14 * s
         self.create_text(pad, y, anchor="nw", text=self.kicker, font=f["kicker"], fill=th["kicker"])
         y += f["kicker"].metrics("linespace") + 4 * s
         line = self.create_text(pad, y, anchor="nw", text=self.text, font=f["line"], fill=th["text"], width=room)
         y = self.bbox(line)[3] + 2 * s
-        sub = self.create_text(pad, y, anchor="nw", text=self.sub, font=f["body"], fill=th["body"], width=room)
+        sub = self.create_text(pad, y, anchor="nw", text=self.sub or " ", font=f["body"], fill=th["body"],
+                               width=room)
         height = self.bbox(sub)[3] + 14 * s
         self.tag_lower(rounded(self, 1, 1, w - 1, height - 1, 12 * s, fill=th["banner_bg"],
                                outline=th["banner_line"]))
-        x1, x2, cy, tags = w - pad - bw, w - pad, height / 2, ("button",)
-        if th["warn_button"] == "chunky":  # white with an ink edge, on a solid ink shadow it presses down onto
-            drop = 3 * s if self.pressed else 0
-            rounded(self, x1, cy - bh / 2 + 3 * s, x2, cy + bh / 2 + 3 * s, 9 * s, fill=th["text"], outline="",
-                    tags=tags)
-            rounded(self, x1, cy - bh / 2 + drop, x2, cy + bh / 2 + drop, 9 * s, fill="#FFFFFF",
-                    outline=th["text"], width=2 * s, tags=tags)
-            self.create_text((x1 + x2) / 2, cy + drop, text=self.action_label, font=bf, fill=th["text"], tags=tags)
-        else:  # an outline in the warning colour, filled a little while pressed
-            rounded(self, x1, cy - bh / 2, x2, cy + bh / 2, 9 * s, outline=th["warn"],
-                    fill=mix(th["banner_bg"], th["warn"], 0.18 if self.pressed else 0), tags=tags)
-            self.create_text((x1 + x2) / 2, cy, text=self.action_label, font=bf, fill=th["warn"], tags=tags)
+        x1, x2, cy = w - pad - bw, w - pad, height / 2
+        if self.mode == "note":
+            self._button(x1, x2, cy, bh)
+            self.button_box = (x1, cy - bh / 2, x2, cy + bh / 2 + 3 * s)
+        else:
+            self._bar(x1, x2, cy, bh)
+            self.button_box = None
         if int(float(self["height"])) != int(height):
             self.configure(height=int(height))
+
+    def _button(self, x1, x2, cy, bh):
+        th, s, bf, tags = self.app.th, self.app.s, self.app.fonts["button"], ("button",)
+        if th["warn_button"] == "chunky":  # white with an ink edge, on a solid ink shadow it presses down onto
+            drop = 3 * s if self.pressed else (1 * s if self.hover else 0)
+            rounded(self, x1, cy - bh / 2 + 3 * s, x2, cy + bh / 2 + 3 * s, 9 * s, fill=th["text"], outline="",
+                    tags=tags)
+            rounded(self, x1, cy - bh / 2 + drop, x2, cy + bh / 2 + drop, 9 * s,
+                    fill=mix("#FFFFFF", th["hit_mark"] or th["warn"], 0.6) if self.hover and not self.pressed
+                    else "#FFFFFF",
+                    outline=th["text"], width=2 * s, tags=tags)
+            self.create_text((x1 + x2) / 2, cy + drop, text=self.action_label, font=bf, fill=th["text"], tags=tags)
+        else:  # an outline in the warning colour, filled a little on hover and more while pressed
+            fill = 0.28 if self.pressed else (0.10 if self.hover else 0)
+            rounded(self, x1, cy - bh / 2, x2, cy + bh / 2, 9 * s, outline=th["warn"],
+                    width=2 * s if self.hover or self.pressed else 1,
+                    fill=mix(th["banner_bg"], th["warn"], fill), tags=tags)
+            self.create_text((x1 + x2) / 2, cy, text=self.action_label, font=bf, fill=th["warn"], tags=tags)
+
+    def _bar(self, x1, x2, cy, bh):
+        """The button, pressed in and filling from the left. Tk can't clip, so
+        the filled part is its own rounded shape, drawn under the outline."""
+        th, s, bf = self.app.th, self.app.s, self.app.fonts["button"]
+        r = 9 * s
+        if th["warn_button"] == "chunky":  # stays pressed down onto its shadow until the build ends
+            drop = 3 * s
+            rounded(self, x1, cy - bh / 2 + 3 * s, x2, cy + bh / 2 + 3 * s, r, fill=th["text"], outline="")
+            top, bottom, ground, fillc, edge, width = (cy - bh / 2 + drop, cy + bh / 2 + drop, "#FFFFFF",
+                                                       th["hit_mark"] or "#FFC4A8", th["text"], 2 * s)
+            label_y, label_c = cy + drop, th["text"]
+        else:
+            top, bottom, ground, fillc, edge, width = (cy - bh / 2, cy + bh / 2, th["banner_bg"],
+                                                       mix(th["banner_bg"], th["warn"], 0.38), th["warn"], 1)
+            label_y, label_c = cy, th["text"]
+        rounded(self, x1, top, x2, bottom, r, fill=ground, outline="")
+        inset = width / 2
+        if self.step == "approve" and self.mode == "busy":
+            if self.app.list.motion:  # nothing to count yet: a short piece sweeps to and fro
+                seg = (x2 - x1) * 0.32
+                p = (math.sin((time.monotonic() - self.t0) * 2.6 - math.pi / 2) + 1) / 2
+                a = x1 + inset + p * (x2 - x1 - 2 * inset - seg)
+                rounded(self, a, top + inset, a + seg, bottom - inset, r, fill=fillc, outline="")
+        elif self.frac > 0:
+            fw = (x2 - x1 - 2 * inset) * min(1.0, self.frac)
+            rounded(self, x1 + inset, top + inset, x1 + inset + fw, bottom - inset, r, fill=fillc, outline="")
+        rounded(self, x1, top, x2, bottom, r, fill="", outline=edge, width=width)
+        self.create_text((x1 + x2) / 2, label_y, text=self.bar_label(), font=bf, fill=label_c)
 
 
 class Footer(tk.Canvas):
@@ -1067,9 +1363,11 @@ class Footer(tk.Canvas):
 
     KEYS = ((("Ctrl", "Shift", "C"), "copy path"), (("Ctrl", "Enter"), "open"))
 
-    def __init__(self, app):
-        super().__init__(app.root, bg=app.th["page"], height=int(40 * app.s), highlightthickness=0, bd=0)
+    def __init__(self, app, master=None, keys=None):
+        super().__init__(master or app.files, bg=app.th["page"], height=int(40 * app.s), highlightthickness=0, bd=0)
         self.app, self.text, self.kind, self.tail = app, "", "info", ""
+        if keys is not None:
+            self.KEYS = keys
         self.bind("<Configure>", lambda e: self.draw())
 
     def set_status(self, text, kind="info", tail=""):
@@ -1114,6 +1412,226 @@ class Footer(tk.Canvas):
         self.create_text(left, cy, anchor="w", text=text, font=font, fill=th["sub"])
 
 
+TABS = [("files", "Files"), ("registry", "Registry"), ("cleanroom", "Clean room")]
+
+# Each tab's icon, drawn in a 16 x 16 box: lines through points, boxes, and
+# the right half of a circle.
+TAB_ICONS = {
+    "files": [("line", (2, 4.5, 6.2, 4.5, 7.8, 6.2, 14, 6.2, 14, 12.8, 2, 12.8, 2, 4.5))],
+    "registry": [("line", (4.5, 2.5, 4.5, 13.5)), ("line", (4.5, 5.5, 9.5, 5.5)), ("line", (4.5, 11, 9.5, 11)),
+                 ("box", (11, 4, 14, 7)), ("box", (11, 9.5, 14, 12.5))],
+    "cleanroom": [("line", (5.5, 3.5, 3, 6, 5.5, 8.5)), ("line", (3, 6, 10, 6)), ("half", (6.5, 6, 13.5, 13)),
+                  ("line", (10, 13, 6, 13))],
+}
+
+
+def draw_tab_icon(c, name, x, y, s, colour, tags=()):
+    width = max(1, 1.6 * s)
+    for kind, pts in TAB_ICONS[name]:
+        xy = [(x if i % 2 == 0 else y) + v * s for i, v in enumerate(pts)]
+        if kind == "line":
+            c.create_line(*xy, fill=colour, width=width, capstyle="round", joinstyle="round", tags=tags)
+        elif kind == "box":
+            c.create_rectangle(*xy, outline=colour, width=width, tags=tags)
+        else:
+            c.create_arc(*xy, start=-90, extent=180, style="arc", outline=colour, width=width, tags=tags)
+
+
+class TabBar(tk.Canvas):
+    """The tools along the top: underlined tabs on dark water, a white pill
+    in a pale track on the light theme."""
+
+    def __init__(self, app):
+        th, s = app.th, app.s
+        super().__init__(app.root, bg=th["page"], height=int(44 * s), highlightthickness=0, bd=0)
+        self.app = app
+        self.bind("<Configure>", lambda e: self.draw())
+        for name, _ in TABS:
+            tag = "tab-" + name
+            self.tag_bind(tag, "<Button-1>", lambda e, n=name: app.show_tab(n))
+            self.tag_bind(tag, "<Enter>", lambda e: self.configure(cursor="hand2"))
+            self.tag_bind(tag, "<Leave>", lambda e: self.configure(cursor=""))
+
+    def draw(self):
+        if self.winfo_width() > 1:
+            self.paint(self.winfo_width())
+
+    def paint(self, w):
+        """Draw at w pixels wide: draw() passes the canvas's own width."""
+        self.delete("all")
+        app, th, s, f = self.app, self.app.th, self.app.s, self.app.fonts
+        h = 44 * s
+        if th["dark"]:
+            if th["tab_line"]:
+                self.create_line(0, h - 1, w, h - 1, fill=th["tab_line"])
+            x = 20 * s
+            for name, label in TABS:
+                on, tags = name == app.tab, ("tab-" + name,)
+                font = f["tab_on"] if on else f["tab"]
+                tw = 2 * s + 16 * s + 8 * s + font.measure(label) + 2 * s
+                self.create_rectangle(x, 0, x + tw, h, fill=th["page"], outline="", tags=tags)
+                draw_tab_icon(self, name, x + 2 * s, h / 2 - 7 * s, s, th["tab_icon_on" if on else "tab_icon"], tags)
+                self.create_text(x + 26 * s, h / 2 + s, anchor="w", text=label, font=font,
+                                 fill=th["tab_text_on" if on else "tab_text"], tags=tags)
+                if on:
+                    self.create_rectangle(x, h - 2 * s, x + tw, h, fill=th["accent"], outline="", tags=tags)
+                x += tw + 26 * s
+            return
+        widths = [14 * s + 16 * s + 8 * s + f["tab_on" if n == app.tab else "tab"].measure(label) + 14 * s
+                  for n, label in TABS]
+        pad, bh = 3 * s, 30 * s
+        y1, y2 = h - bh - 2 * pad, h
+        x = 20 * s
+        rounded(self, x, y1, x + 2 * pad + sum(widths) + 2 * s * (len(TABS) - 1), y2, 11 * s, fill=th["track"],
+                outline="")
+        x += pad
+        for (name, label), tw in zip(TABS, widths):
+            on, tags = name == app.tab, ("tab-" + name,)
+            top = y1 + pad
+            if on:
+                rounded(self, x, top + s, x + tw, top + bh + s, 8 * s, fill=th["pill_shadow"], outline="", tags=tags)
+                rounded(self, x, top, x + tw, top + bh, 8 * s, fill=th["pill"], outline="", tags=tags)
+            else:
+                self.create_rectangle(x, top, x + tw, top + bh, fill=th["track"], outline="", tags=tags)
+            draw_tab_icon(self, name, x + 14 * s, top + bh / 2 - 8 * s, s, th["tab_icon_on" if on else "tab_icon"],
+                          tags)
+            self.create_text(x + 38 * s, top + bh / 2, anchor="w", text=label, font=f["tab_on" if on else "tab"],
+                             fill=th["tab_text_on" if on else "tab_text"], tags=tags)
+            x += tw + 2 * s
+
+
+def drive_rows(drives, current, note=None):
+    """The drive menu's rows: each drive with its name, what it is (file
+    system and how current its index is) and what picking it does."""
+    rows = []
+    for d in drives:
+        drive, problem = d["drive"], d["problem"]
+        row = {"drive": drive, "name": d["label"] or "Local disk", "end": "", "off": bool(problem)}
+        if problem:
+            if d["fs"]:
+                row["sub"] = f"{d['fs']} · Sonar searches NTFS drives only"
+            elif "BitLocker" in problem:
+                row["sub"] = "Locked with BitLocker"
+            else:
+                row["sub"] = "Can't be read right now"
+        elif not d["indexed"]:
+            row["sub"], row["end"] = "NTFS · no index yet", "Build index"
+        else:
+            if drive == current and note and note.get("at"):
+                row["sub"] = f"NTFS · caught up at {clock(note['at'])}"
+            else:
+                try:
+                    row["sub"] = f"NTFS · indexed {clock(os.path.getmtime(fs.db_path(drive)))}"
+                except OSError:
+                    row["sub"] = "NTFS"
+            if drive == current:
+                row["end"] = "Searching"
+        rows.append(row)
+    return rows
+
+
+class DriveMenu(tk.Canvas):
+    """The PC's drives, opened from "All of C:". Up and Down move, Enter or a
+    click picks one, Esc or a click anywhere else closes it."""
+
+    def __init__(self, app, rows):
+        super().__init__(app.root, bg=app.th["page"], highlightthickness=0, bd=0)
+        self.app, self.rows = app, rows
+        self.row_h, self.pad = int(50 * app.s), int(6 * app.s)
+        cur = [i for i, r in enumerate(rows) if r["drive"] == app.drive]
+        self.hover = cur[0] if cur else 0
+        self.bind("<Configure>", lambda e: self.draw())
+        self.bind("<Motion>", self._motion)
+        self.bind("<Button-1>", self._click)
+
+    def height(self):
+        return len(self.rows) * self.row_h + 2 * self.pad + int(4 * self.app.s)
+
+    def _index_at(self, y):
+        i = int((y - self.pad) // self.row_h)
+        return i if 0 <= i < len(self.rows) else -1
+
+    def _motion(self, e):
+        i = self._index_at(e.y)
+        if i >= 0 and i != self.hover:
+            self.hover = i
+            self.draw()
+
+    def _click(self, e):
+        i = self._index_at(e.y)
+        if i >= 0:
+            self.app.switch_drive(self.rows[i]["drive"])
+
+    def key(self, name):
+        if name == "escape":
+            self.app.close_drives()
+        elif name in ("down", "up"):
+            self.hover = (self.hover + (1 if name == "down" else -1)) % len(self.rows)
+            self.draw()
+        elif name == "open":
+            self.app.switch_drive(self.rows[self.hover]["drive"])
+
+    def draw(self):
+        if self.winfo_width() > 1:
+            self.paint(self.winfo_width())
+
+    def paint(self, w):
+        """Draw at w pixels wide: draw() passes the canvas's own width."""
+        self.delete("all")
+        app, th, s, f = self.app, self.app.th, self.app.s, self.app.fonts
+        h = self.height()
+        drop = 3 * s if not th["dark"] else 4 * s
+        rounded(self, 0, drop, w - 1, h - 1, 12 * s, fill=th["menu_shadow"], outline="")
+        rounded(self, 0, 0, w - 1, h - 1 - drop, 12 * s, fill=th["menu_bg"], outline=th["menu_line"])
+        for i, r in enumerate(self.rows):
+            y = self.pad + i * self.row_h
+            current = r["drive"] == app.drive
+            if current or i == self.hover:
+                tint = th["sel"] if current else mix(th["menu_bg"], th["sel"], 0.55)
+                rounded(self, self.pad, y, w - self.pad, y + self.row_h - 2 * s, 8 * s, fill=tint, outline="")
+            bg = th["menu_bg"]
+
+            def ink(colour, r=r):
+                return mix(colour, bg, 0.45) if r["off"] else colour
+
+            cy = y + (self.row_h - 2 * s) / 2
+            x = self.pad + 10 * s
+            self.create_text(x, cy, anchor="w", text=r["drive"], font=f["drive"], fill=ink(th["text"]))
+            x += 44 * s
+            end_w = f["ui_on"].measure(r["end"]) if r["end"] else 0
+            room = w - x - self.pad - 14 * s - end_w - 12 * s
+            self.create_text(x, cy - 8.5 * s, anchor="w", text=fit(r["name"], f["ui_on"], room, keep_end=False),
+                             font=f["ui_on"], fill=ink(th["text"]))
+            self.create_text(x, cy + 9 * s, anchor="w", text=fit(r["sub"], f["mono"], room, keep_end=False),
+                             font=f["mono"], fill=ink(th["sub"]))
+            if r["end"]:
+                colour = th["warn"] if r["end"] == "Build index" else th["accent"] if th["dark"] else th["kicker"]
+                self.create_text(w - self.pad - 12 * s, cy, anchor="e", text=r["end"], font=f["ui_on"], fill=colour)
+
+
+class Page(tk.Frame):
+    """A tab other than Files. The window calls shown() when it comes to the
+    front, key(name) for each of KEYS while it is in front, may_close() before
+    the window closes (False keeps it open) and close() as it does."""
+
+    def __init__(self, app):
+        super().__init__(app.root, bg=app.th["page"])
+        self.app = app
+
+    def shown(self):
+        pass
+
+    def key(self, name):
+        if name == "escape":
+            self.app.ask_close()
+
+    def may_close(self):
+        return True
+
+    def close(self):
+        pass
+
+
 class Setting:
     """An on/off choice in the options row."""
 
@@ -1132,25 +1650,30 @@ class App:
         self.s = s = root.winfo_fpixels("1i") / 96.0
         root.title(window_title(folder))
         root.configure(bg=th["page"])
-        root.geometry(f"{int(820 * s)}x{int(580 * s)}")
-        root.minsize(int(600 * s), int(420 * s))
+        root.geometry(f"{int(820 * s)}x{int(600 * s)}")
+        root.minsize(int(620 * s), int(460 * s))
         root.update_idletasks()
         style_title_bar(root, th)
         self.fonts = make_fonts(root, th, s)
         self.logo_small, self.logo_big = logo_image(round(24 * s), root), logo_image(round(48 * s), root)
         whole_disk = len(folder.rstrip("\\")) <= 2
-        self.scope_shown = not whole_disk
+        self.home, self.from_folder = drive, not whole_disk   # the drive the window was opened on
         self.only_here, self.all_words = Setting(not whole_disk), Setting(False)
         self.query = tk.StringVar()
-        self.seq, self.shown_seq, self.after_id, self.ready = 0, 0, None, False
+        self.seq, self.shown_seq, self.after_id, self.ready, self.gen = 0, 0, None, False, 0
         self.inbox, self.closed, self.note, self.searcher = queue.Queue(), False, None, None
+        self.tab, self.pages, self.drive_menu = "files", {}, None
 
+        self.tabs = TabBar(self)
+        self.tabs.pack(fill="x")
+        self.files = tk.Frame(root, bg=th["page"])
+        self.files.pack(fill="both", expand=True)
         self.header = Header(self)
-        self.header.pack(fill="x")
+        self.header.pack(fill="x", pady=(int(4 * s), 0))
         self.entry, self.count = self.header.entry, self.header.count
         self.footer = Footer(self)
         self.footer.pack(side="bottom", fill="x")
-        self.listwrap = Panel(root, th, s)
+        self.listwrap = Panel(self.files, th, s)
         self.listwrap.pack(fill="both", expand=True, padx=int(20 * s))
         self.banner = Banner(self)
         self.icons = Icons(round(24 * s), self.post)
@@ -1166,24 +1689,159 @@ class App:
 
         self.poll_id = root.after(25, self._poll)
         self.query.trace_add("write", lambda *a: self.changed())
-        for key, fn in [("<Down>", lambda e: self.list.step(1)), ("<Up>", lambda e: self.list.step(-1)),
-                        ("<Next>", lambda e: self.list.step(8)), ("<Prior>", lambda e: self.list.step(-8)),
-                        ("<Return>", lambda e: self.open_selected(False)),
-                        ("<Control-Return>", lambda e: self.open_selected(True)),
-                        ("<Control-Shift-C>", lambda e: self.copy_path()),
-                        ("<Control-Shift-c>", lambda e: self.copy_path()),
-                        ("<Escape>", self.escape)]:
-            root.bind(key, lambda e, fn=fn: (fn(e), "break")[1])
-        root.protocol("WM_DELETE_WINDOW", self.close)
+        for key, name in KEYS:
+            root.bind(key, lambda e, name=name: (self.on_key(name, e), "break")[1])
+        root.bind("<Button-1>", self._click_anywhere, add="+")
+        root.protocol("WM_DELETE_WINDOW", self.ask_close)
         self.list.show_state("loading", "Opening the index")
         self.footer.set_status("Getting ready")
         self.entry.focus_set()
 
+    # --- tabs and keys ---
+    def show_tab(self, name):
+        """Show one tool. Each tab other than Files is made the first time it is shown."""
+        if name == self.tab:
+            return
+        self.close_drives()
+        old = self.files if self.tab == "files" else self.pages[self.tab]
+        old.pack_forget()
+        if name != "files" and name not in self.pages:
+            self.pages[name] = make_page(name, self)
+        new = self.files if name == "files" else self.pages[name]
+        new.pack(fill="both", expand=True)
+        self.tab = name
+        self.tabs.draw()
+        if name == "files":
+            self.entry.focus_set()
+        else:
+            new.shown()
+
+    def on_key(self, name, e=None):
+        """A key from KEYS, for the tab on show (or the open drive menu)."""
+        if name.startswith("tab") and name[3:].isdigit():
+            self.show_tab(TABS[int(name[3:]) - 1][0])
+            return
+        if name in ("next_tab", "prev_tab"):
+            names = [n for n, _ in TABS]
+            self.show_tab(names[(names.index(self.tab) + (1 if name == "next_tab" else -1)) % len(names)])
+            return
+        if self.drive_menu is not None and name in ("down", "up", "open", "escape"):
+            self.drive_menu.key(name)
+            return
+        if self.tab != "files":
+            self.pages[self.tab].key(name)
+            return
+        fn = {"down": lambda: self.list.step(1), "up": lambda: self.list.step(-1),
+              "pgdn": lambda: self.list.step(8), "pgup": lambda: self.list.step(-8),
+              "open": lambda: self.open_selected(False), "run": lambda: self.open_selected(True),
+              "copy": self.copy_path, "escape": lambda: self.escape(e), "drives": self.open_drives}.get(name)
+        if fn:
+            fn()
+
+    # --- drives ---
+    def here_shown(self):
+        """Whether "Only <folder>" is offered: the window was opened on a folder, on the drive shown."""
+        return self.from_folder and self.drive == self.home
+
+    def all_pressed(self):
+        if self.only_here.on:
+            self.set_scope(False)
+        else:
+            self.open_drives()
+
+    def open_drives(self):
+        if self.drive_menu is not None:
+            self.close_drives()
+            return
+        self.drive_menu = menu = DriveMenu(self, drive_rows(fs.local_drives(), self.drive, self.note))
+        s, h = self.s, self.header
+        box = h.bbox("all") if h.find_withtag("all") else (int(20 * s), 0, 0, int(104 * s))
+        x = h.winfo_rootx() - self.root.winfo_rootx() + box[0]
+        y = h.winfo_rooty() - self.root.winfo_rooty() + box[3] + int(6 * s)
+        width = int(min(420 * s, max(300 * s, self.root.winfo_width() - x - 20 * s)))
+        menu.place(x=x, y=y, width=width, height=menu.height())
+        self.root.tk.call("raise", menu._w)   # over the tab's widgets (a Canvas's own lift() moves drawn items)
+        menu.paint(width)
+
+    def close_drives(self):
+        if self.drive_menu is not None:
+            self.drive_menu.destroy()
+            self.drive_menu = None
+
+    def _click_anywhere(self, e):
+        if self.drive_menu is not None and e.widget is not self.drive_menu and e.widget is not self.header:
+            self.close_drives()
+
+    def drive_info(self, drive):
+        for d in fs.local_drives():
+            if d["drive"] == drive:
+                return d
+        return {"drive": drive, "label": "", "fs": "", "problem": fs.drive_problem(drive),
+                "indexed": os.path.exists(fs.db_path(drive))}
+
+    def switch_drive(self, drive):
+        """Search another drive: picked in the drive menu."""
+        self.close_drives()
+        if drive == self.drive and self.searcher is not None:
+            return
+        self.stop_searching()
+        self.drive, self.note = drive, None
+        self.banner.hide()
+        if not self.here_shown():
+            self.only_here.on = False
+        self.header.set_count("")
+        self.header.draw()
+        self.entry.focus_set()
+        self.use(self.drive_info(drive))
+
+    def begin(self):
+        """Start on the window's own drive: search it, or say why not yet."""
+        self.use(self.drive_info(self.drive))
+
+    def use(self, info):
+        d = info["drive"]
+        if info["problem"]:
+            if info["fs"]:
+                body, foot = (f"{d} is {info['fs']}. Sonar reads the NTFS file table, so it searches NTFS drives "
+                              "only."), f"{d} is not NTFS"
+            else:
+                body, foot = info["problem"], f"{d} is locked" if "BitLocker" in info["problem"] else \
+                    f"{d} can't be read"
+            self.list.show_state("blocked", f"Sonar can't search {d}", body)
+            self.footer.set_status(foot, "info")
+        elif not info["indexed"]:
+            self.list.show_state("noindex", f"No index of {d} yet",
+                                 f"Building it reads {d}’s file table once. Windows asks for admin rights, and it "
+                                 "takes about 30 s.", f"Build the index of {d}", lambda: _build_then_start(self, d))
+            self.footer.set_status(f"{d} has no index yet", "warn")
+        else:
+            self.start()
+
     # --- getting ready ---
     def start(self):
         self.ready = False
-        self.searcher = Searcher(self.drive, self.post, self.set_status, self.show)
+        gen = self.gen = self.gen + 1   # what an older searcher still posts is dropped
+
+        def status(*a):
+            if gen == self.gen:
+                self.set_status(*a)
+
+        def done(seq, r):
+            if gen == self.gen:
+                self.show(seq, r)
+
+        self.searcher = Searcher(self.drive, self.post, status, done)
         self.searcher.start()
+
+    def stop_searching(self):
+        """Stop the searcher and drop anything it still posts. Returns it, so
+        a rebuild can wait for its connection to close."""
+        old, self.searcher, self.ready = self.searcher, None, False
+        self.gen += 1
+        self.seq += 1
+        if old:
+            old.stop()
+        return old
 
     def post(self, fn):
         """Called from the search thread: Tk may only be touched from the
@@ -1250,14 +1908,13 @@ class App:
     def rebuild(self):
         """Build the index again, to fill a blind spot. The searcher goes
         first: its connection holds the index file open."""
-        self.banner.hide()
-        old, self.searcher, self.ready = self.searcher, None, False
-        if old:
-            old.stop()
-        _build_then_start(self, self.drive, wait_for=old)
+        _build_then_start(self, self.drive, wait_for=self.stop_searching())
 
-    def build_failed(self):
-        why = "The Windows prompt was declined, or the build stopped."
+    def build_failed(self, why=None):
+        """why: what went wrong, in cmd_build's words."""
+        self.banner.mode = "note"  # no Done to linger on
+        self.banner.hide()
+        why = why or "The Windows prompt was declined, or the build stopped."
         if os.path.exists(fs.db_path(self.drive)):  # a rebuild that did not happen: the old index is still there
             self.list.show_state("error", "The index wasn't rebuilt.", why, "Search the old index", self.start)
         else:
@@ -1379,7 +2036,15 @@ class App:
         if self.query.get():
             self.query.set("")
         else:
-            self.close()
+            self.ask_close()
+
+    def ask_close(self):
+        """The window's close button, and Esc: a tab busy with something that
+        must not be cut short (a recording) asks first."""
+        for page in self.pages.values():
+            if not page.may_close():
+                return
+        self.close()
 
     def close(self):
         self.closed = True
@@ -1387,6 +2052,10 @@ class App:
             if job:
                 self.root.after_cancel(job)
         self.list.stop_anim()
+        self.banner._cancel()
+        self.close_drives()
+        for page in self.pages.values():
+            page.close()
         if self.searcher:
             self.searcher.stop()
         self.icons.stop()
@@ -1402,29 +2071,72 @@ def _log_error(text):
         pass
 
 
+KEYS = [("<Down>", "down"), ("<Up>", "up"), ("<Next>", "pgdn"), ("<Prior>", "pgup"), ("<Return>", "open"),
+        ("<Control-Return>", "run"), ("<Control-Shift-C>", "copy"), ("<Control-Shift-c>", "copy"),
+        ("<Escape>", "escape"), ("<Alt-Down>", "drives"), ("<Control-Key-1>", "tab1"), ("<Control-Key-2>", "tab2"),
+        ("<Control-Key-3>", "tab3"), ("<Control-Tab>", "next_tab"), ("<Control-Shift-Tab>", "prev_tab")]
+
+
+def make_page(name, app):
+    """The Registry or Clean room tab, made the first time it is shown."""
+    if name == "registry":
+        import regsearch_window
+        return regsearch_window.RegistryPage(app)
+    import cleanroom_window
+    return cleanroom_window.CleanPage(app)
+
+
 def _build_then_start(app, drive, wait_for=None):
     """Build the index of drive on a thread (Windows asks for administrator
     rights), then start searching. wait_for is a searcher being replaced: its
     connection must be closed before the new index can take the file's place."""
-    app.list.show_state("loading", f"Building the index of {drive}", "Approve the Windows prompt. It takes about 30 s.")
-    app.footer.set_status("Building the index")
+    rebuilding = os.path.exists(fs.db_path(drive))
+    app.list.show_state("loading", f"{'Rebuilding' if rebuilding else 'Building'} the index of {drive}",
+                        "Approve the Windows prompt. It takes about 30 s.")
+    app.footer.set_status("Rebuilding the index" if rebuilding else "Building the index")
     app.header.set_count("")
+    app.banner.start_build(rebuilding)
+
+    failure = [None]   # why the build failed, in cmd_build's words
+
+    def report(step, done=0, total=0, rough=False, why=None):
+        if step == "failed":
+            failure[0] = why
+            return
+
+        def show():
+            if app.drive != drive:   # another drive was picked: its banner is not this build's
+                return
+            app.banner.set_step(step, done, total, rough)
+            if step == "reading" and done == 0:  # the prompt was approved
+                app.list.show_state("loading", app.list.title, "Search is back when it's done.")
+        app.post(show)
 
     def work():
         if wait_for is not None:
             wait_for.join(30)
         try:
-            code = fs.cmd_build(drive)
-        except Exception:
-            code = 1
+            code = fs.cmd_build(drive, progress=report)
+        except Exception as e:   # the helper stopped, or timed out: its own words say which
+            code, failure[0] = 1, f"The build stopped: {e}"
             _log_error(traceback.format_exc())
-        app.post(app.start if code == 0 else app.build_failed)
+
+        def then():
+            if app.drive == drive:   # still on that drive: another may have been picked meanwhile
+                app.start() if code == 0 else app.build_failed(failure[0])
+
+        app.post(then)
 
     threading.Thread(target=work, daemon=True).start()
 
 
 def window_title(folder):
     return f"Sonar - {folder}"
+
+
+def default_folder():
+    """Where the window opens with no folder given: the whole system drive."""
+    return fs.system_drive() + "\\"
 
 
 def bring_forward(folder):
@@ -1460,16 +2172,7 @@ def run(folder):
     root.iconbitmap(default=fs.ICON)
     try:
         app = App(root, folder, drive)
-        if not os.path.exists(fs.db_path(drive)):
-            app.list.show_state("loading", f"No index of {drive} yet")
-            if messagebox.askyesno("Sonar", f"There is no index of {drive} yet.\n\nBuild it now? Windows will "
-                                   "ask for administrator rights once, to read the drive's file table.", parent=root):
-                _build_then_start(app, drive)
-            else:
-                app.close()
-                return 0
-        else:
-            app.start()
+        app.begin()
         root.mainloop()
         return 0
     except Exception:
@@ -1480,4 +2183,4 @@ def run(folder):
 
 
 if __name__ == "__main__":
-    sys.exit(run(sys.argv[1] if len(sys.argv) > 1 else os.getcwd()))
+    sys.exit(run(sys.argv[1] if len(sys.argv) > 1 else default_folder()))

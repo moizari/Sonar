@@ -28,6 +28,7 @@ import ctypes
 import ctypes.wintypes as wt
 import datetime as _dt
 import os
+import re
 import shutil
 import sqlite3
 import struct
@@ -60,12 +61,15 @@ BACKUP_SEMANTICS = 0x02000000
 INVALID_HANDLE = wt.HANDLE(-1).value
 FSCTL_QUERY_USN_JOURNAL = 0x000900F4
 FSCTL_QUERY_FILE_LAYOUT = 0x00090277
+FSCTL_GET_NTFS_VOLUME_DATA = 0x00090064
+FSCTL_ENUM_USN_DATA = 0x000900B3
 FSCTL_READ_UNPRIVILEGED_USN_JOURNAL = 0x000903AB
 LAYOUT_RESTART, LAYOUT_INCLUDE_NAMES = 0x1, 0x2
 NAME_MAIN, NAME_DOS_ONLY = 0x1, 0x2
 LAYOUT_FILE = struct.Struct("<IIIIQI")   # version, next offset, flags, attributes, file id, first name offset
 LAYOUT_NAME = struct.Struct("<IIQI")     # next offset, flags, parent id, name length (name at +24)
 ERROR_HANDLE_EOF = 38
+ERROR_NOT_SUPPORTED = 50
 ERROR_JOURNAL_ENTRY_DELETED = 1181
 GONE_ERRORS = {2, 3, 87, 1168}  # not found, path not found, invalid parameter (no such id), element not found
 
@@ -119,6 +123,18 @@ def open_volume(drive):
     return _open("\\\\.\\" + drive, GENERIC_READ)
 
 
+def mft_records(hvol):
+    """How many records the file table has room for, in use or free: a
+    ceiling on what a build reads, for its progress bar. 0 if unknown."""
+    out = ctypes.create_string_buffer(128)
+    n, err = _ioctl(hvol, FSCTL_GET_NTFS_VOLUME_DATA, None, out)
+    if err or n < 64:
+        return 0
+    per, = struct.unpack_from("<I", out.raw, 48)    # BytesPerFileRecordSegment
+    valid, = struct.unpack_from("<q", out.raw, 56)  # MftValidDataLength
+    return valid // per if per else 0
+
+
 def _ioctl(h, code, inbuf, out):
     n = wt.DWORD()
     ib = ctypes.create_string_buffer(inbuf, len(inbuf)) if inbuf else None
@@ -165,6 +181,48 @@ def layout_files(hvol):
         if err:
             raise ctypes.WinError(err)
         yield from parse_layout(ctypes.string_at(out, n))
+
+
+def usn_files(hvol, high_usn):
+    """Every file and folder in the file table, one name each
+    (FSCTL_ENUM_USN_DATA), in the shape layout_files gives. Names a file has
+    through its other hard links are missing."""
+    out = ctypes.create_string_buffer(1 << 20)
+    start = 0
+    while True:
+        n, err = _ioctl(hvol, FSCTL_ENUM_USN_DATA, struct.pack("<Qqq", start, 0, high_usn), out)
+        if err == ERROR_HANDLE_EOF:
+            return
+        if err:
+            raise ctypes.WinError(err)
+        data = ctypes.string_at(out, n)
+        for frn, parent, _usn, _ts, _reason, attrs, name in iter_records(data):
+            yield frn, attrs, [(parent, name, True)]
+        nxt = struct.unpack_from("<Q", data)[0]
+        if n <= 8 or nxt == start:
+            return
+        start = nxt
+
+
+def table_files(hvol, high_usn):
+    """layout_files, or usn_files when the drive turns the layout request
+    down. On 8 Dec 2026 C: answered FSCTL_QUERY_FILE_LAYOUT with error 50
+    (not supported) on its first call, while FSCTL_ENUM_USN_DATA on the same
+    handle read all 2 million records. Twenty minutes later the layout request
+    worked again, so the cause is unknown (a filter driver such as bindflt or
+    wcifs is one guess). Without this the whole build fails."""
+    files = layout_files(hvol)
+    try:
+        first = next(files)
+    except StopIteration:
+        return
+    except OSError as e:
+        if getattr(e, "winerror", None) != ERROR_NOT_SUPPORTED:
+            raise
+        yield from usn_files(hvol, high_usn)
+        return
+    yield first
+    yield from files
 
 
 def parse_layout(data):
@@ -369,8 +427,10 @@ def split_names(frn, names):
     return (names[i][0], names[i][1]), [(p, n) for k, (p, n, _m) in enumerate(names) if k != i]
 
 
-def build_index_file(path, drive, files, journal_id, next_usn, root):
-    """files: iterable of (frn, attributes, [(parent, name, is_main)])."""
+def build_index_file(path, drive, files, journal_id, next_usn, root, progress=None):
+    """files: iterable of (frn, attributes, [(parent, name, is_main)]).
+    progress(step, done) hears ("reading", files so far) every 10,000 files,
+    then ("indexing", files) when the full-text index is being made."""
     if os.path.exists(path):
         os.remove(path)
     con = sqlite3.connect(path, isolation_level=None)
@@ -383,6 +443,8 @@ def build_index_file(path, drive, files, journal_id, next_usn, root):
             continue
         sf = s64(frn)
         rows.append((sf, s64(main[0]), main[1], 1 if attrs & ATTR_DIRECTORY else 0))
+        if progress and len(rows) % 10000 == 0:
+            progress("reading", count + len(rows))
         extra.extend((sf, s64(p), n) for p, n in others)
         if len(rows) >= 50000:
             con.executemany("INSERT OR REPLACE INTO e VALUES (?,?,?,?)", rows)
@@ -399,6 +461,8 @@ def build_index_file(path, drive, files, journal_id, next_usn, root):
     con.executemany("INSERT OR REPLACE INTO meta VALUES (?,?)", [
         ("drive", drive), ("journal", str(journal_id)), ("next_usn", next_usn), ("root", s64(root)),
         ("built", now), ("updated", now), ("count", count), ("links", links)])
+    if progress:
+        progress("indexing", count)
     con.execute("SAVEPOINT fts")
     try:
         add_fts(con)  # after the bulk load, so the triggers don't slow it down
@@ -822,10 +886,25 @@ def helper_build(workdir):
     try:
         hvol = open_volume(drive)
         try:
+            # The last index's count says how many files to expect. A first
+            # build has none, so it takes the file table's size: an overcount
+            # (it holds free records too), shown as rough.
+            total, rough = int(cfg.get("expect") or 0), False
+            if not total:
+                total, rough = mft_records(hvol), True
+
+            def progress(step, done):
+                try:
+                    cr.write_json(os.path.join(workdir, "progress.json"),
+                                  {"step": step, "done": done, "total": total, "rough": rough})
+                except OSError:  # the window reading it at that moment: the next one gets through
+                    pass
+
+            progress("reading", 0)
             jid, _first, nxt = query_journal(hvol)
             root = id_of_path(drive + "\\")
-            count, links = build_index_file(os.path.join(workdir, "index.db"), drive, layout_files(hvol),
-                                            jid, nxt, root)
+            count, links = build_index_file(os.path.join(workdir, "index.db"), drive, table_files(hvol, nxt),
+                                            jid, nxt, root, progress)
         finally:
             kernel32.CloseHandle(hvol)
         cr.write_json(os.path.join(workdir, "result.json"),
@@ -850,30 +929,128 @@ def drive_problem(drive):
     return None
 
 
-def cmd_build(drive):
+kernel32.GetWindowsDirectoryW.argtypes = [wt.LPWSTR, wt.UINT]
+kernel32.GetDriveTypeW.argtypes = [wt.LPCWSTR]
+DRIVE_FIXED = 3
+
+
+def system_drive():
+    """The drive Windows is on, as 'C:': %SystemDrive%, or where Windows'
+    own folder is when that is not set."""
+    d = os.environ.get("SystemDrive", "").strip()
+    if len(d) >= 2 and d[1] == ":" and d[0].isalpha():
+        return d[0].upper() + ":"
+    buf = ctypes.create_unicode_buffer(260)
+    kernel32.GetWindowsDirectoryW(buf, 260)
+    return (buf.value[:2] or "C:").upper()
+
+
+def local_drives():
+    """The PC's own fixed drives, in letter order, each a dict of drive,
+    label, fs (file system, "" if unknown), problem (why filesearch can't
+    search it, or None) and indexed (whether it has an index yet)."""
+    out = []
+    mask = kernel32.GetLogicalDrives()
+    for i in range(26):
+        if not mask & (1 << i):
+            continue
+        drive = chr(65 + i) + ":"
+        if kernel32.GetDriveTypeW(drive + "\\") != DRIVE_FIXED:
+            continue
+        label, name, err = ctypes.create_unicode_buffer(261), ctypes.create_unicode_buffer(64), 0
+        if not kernel32.GetVolumeInformationW(drive + "\\", label, 261, None, None, None, name, 64):
+            label.value, name.value, err = "", "", ctypes.get_last_error()
+        out.append({"drive": drive, "label": label.value, "fs": name.value,
+                    "problem": volume_problem(drive, name.value, err), "indexed": os.path.exists(db_path(drive))})
+    return out
+
+
+FVE_E_LOCKED_VOLUME = 0x80310000
+
+
+def volume_problem(drive, fs_name, err):
+    """Why filesearch can't search a drive, in a sentence, or None."""
+    if fs_name == "NTFS":
+        return None
+    if fs_name:
+        return f"{drive} uses {fs_name}, and filesearch needs NTFS"
+    if err & 0xFFFFFFFF == FVE_E_LOCKED_VOLUME:
+        return f"{drive} is locked with BitLocker. Unlock it to search it."
+    return f"{drive} can't be read right now."
+
+
+def failure_text(error, drive):
+    """One sentence for the window from a build helper's traceback."""
+    lines = (error or "").strip().splitlines()
+    last = lines[-1].strip() if lines else "unknown error"
+    m = re.match(r"(?:OSError|PermissionError|FileNotFoundError): \[WinError \d+\] (.*)", last)
+    if m:
+        return f"Windows couldn't read the file table of {drive} ({m.group(1).rstrip('.')})."
+    return f"The build stopped: {last}"
+
+
+def index_count(drive):
+    """How many files the current index holds, or 0 when there is none."""
+    path = db_path(drive)
+    if not os.path.exists(path):
+        return 0
+    try:
+        con = sqlite3.connect(path, timeout=5)
+        try:
+            row = con.execute("SELECT v FROM meta WHERE k = 'count'").fetchone()
+        finally:
+            con.close()
+        return int(row[0]) if row else 0
+    except (sqlite3.Error, ValueError):
+        return 0
+
+
+def cmd_build(drive, progress=None):
+    """progress(step, done=0, total=0, rough=False) hears how the build goes,
+    for the window's progress bar: approve (the Windows prompt is up), reading
+    (done of total files), indexing, catching_up, then done (done files). A
+    build that fails reports ("failed", why=a sentence saying what went wrong)."""
     import cleanroom as cr
+    report = progress or (lambda *a, **k: None)
     problem = drive_problem(drive)
     if problem:
         print(f"filesearch: {problem}", file=sys.stderr)
+        report("failed", why=problem[0].upper() + problem[1:].rstrip(".") + ".")
         return 2
     workdir = os.path.join(rs.DATA_DIR, f"files-build-{drive[0]}")
     shutil.rmtree(workdir, ignore_errors=True)
     os.makedirs(workdir)
-    cr.write_json(os.path.join(workdir, "config.json"), {"drive": drive})
+    cr.write_json(os.path.join(workdir, "config.json"), {"drive": drive, "expect": index_count(drive)})
     t0 = time.time()
     print(f"Windows will ask for administrator rights, to read the file table of {drive}.", flush=True)
+    report("approve")
     try:
         helper = cr.launch_helper("_build", workdir, script="filesearch.py")
     except cr.Cancelled as e:
         shutil.rmtree(workdir, ignore_errors=True)
         print(e)
+        report("failed", why=str(e))
         return 1
     print("Reading the file table...", flush=True)
-    cr.wait_for_file(os.path.join(workdir, "result.json"), helper, "reading the file table", timeout=3600)
+    last = [None]
+
+    def tick():
+        try:
+            p = cr.read_json(os.path.join(workdir, "progress.json"))
+        except (OSError, ValueError):  # not written yet, or being replaced
+            return
+        key = (p.get("step"), p.get("done"))
+        if key != last[0]:
+            last[0] = key
+            report(p.get("step", "reading"), p.get("done", 0), p.get("total", 0), p.get("rough", False))
+
+    cr.wait_for_file(os.path.join(workdir, "result.json"), helper, "reading the file table", timeout=3600,
+                     tick=tick)
     kernel32.CloseHandle(helper)
     r = cr.read_json(os.path.join(workdir, "result.json"))
     if not r.get("ok"):
         print("The build failed:\n" + r.get("error", "unknown error"))
+        report("failed", why=failure_text(r.get("error"), drive))
         return 1
     try:
         os.replace(os.path.join(workdir, "index.db"), db_path(drive))
@@ -881,8 +1058,10 @@ def cmd_build(drive):
         shutil.rmtree(workdir, ignore_errors=True)
         print(f"The new index could not replace {db_path(drive)}: another program has it open. "
               "Close the Sonar window, then run the build again.")
+        report("failed", why="Another program has the index open, so the new one couldn't take its place.")
         return 1
     shutil.rmtree(workdir, ignore_errors=True)
+    report("catching_up", r["count"])
     con = open_index(drive)
     try:
         st = try_update(con, drive)
@@ -893,6 +1072,7 @@ def cmd_build(drive):
           f"in {time.time() - t0:.0f} s. The index is {size:.0f} MB, in {rs.DATA_DIR}.")
     if st.get("error"):
         print(f"Changes made during the build may be missing: could not read the change journal ({st['error']}).")
+    report("done", r["count"])
     return 0
 
 
@@ -1141,9 +1321,11 @@ def _lnk_is_ours(lnk):
         return "filesearch.py".encode("utf-16-le") in f.read()
 
 
-def shortcut_install(lnk=START_MENU_LNK, hotkey=HOTKEY, folder="C:\\"):
-    """Start menu entry "Sonar" that opens the window for the whole drive,
-    with a keyboard shortcut. Refuses to replace a Sonar.lnk it did not make."""
+def shortcut_install(lnk=START_MENU_LNK, hotkey=HOTKEY, folder=None):
+    """Start menu entry "Sonar" that opens the window for the whole system
+    drive, with a keyboard shortcut. Refuses to replace a Sonar.lnk it did
+    not make."""
+    folder = folder or system_drive() + "\\"
     if os.path.exists(lnk) and not _lnk_is_ours(lnk):
         raise RuntimeError(f"{lnk} exists and belongs to something else; left alone")
     os.makedirs(os.path.dirname(lnk), exist_ok=True)

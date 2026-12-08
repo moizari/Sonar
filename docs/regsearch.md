@@ -47,6 +47,19 @@ A PC changes things all the time (browsers, Windows caches), so a diff always ha
 
 Snapshots live in `%LOCALAPPDATA%\Sonar`. A full one is about 145 MB, so delete old ones when done.
 
+## In the window
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="registry-dark.png">
+  <img src="registry.png" alt="The Sonar window's Registry tab searching for notepad">
+</picture>
+
+The Sonar window's **Registry** tab does the same two jobs. **Search** takes words, then Enter, and lists every key, value name and value data that holds any of them, with the words marked. The choices under the box pick names and data, names only or key names only, and which part of the registry to read: HKCU and HKLM\SOFTWARE as the command does, or HKCU, HKLM, or those two and HKU. **Use the index** searches the saved index instead, like `--index`. Enter or a double-click on a result opens Registry Editor at that key, and Ctrl+Shift+C copies its path.
+
+Registry Editor opens at the key it showed last, so the tab first sets that key (the `LastKey` value under `HKCU\Software\Microsoft\Windows\CurrentVersion\Applets\Regedit`) and then starts it. That is the only registry write in the tab. Searching and snapshots never write.
+
+**Snapshots** lists the saved snapshots, newest first. Name one and press **Take snapshot**, or pick one and press **Compare with now**, which takes a new snapshot (kept as `NAME-now`, as `diff NAME` does) and compares the two. **Compare with…** compares two saved ones. The result shows the registry and file changes under their own headings, and **Only lines with** keeps the lines that hold some words, like `--grep`. Esc goes back to the list.
+
 ## Speed
 
 Measured with `python bench/bench_registry.py` on a 6-core, 12-thread Windows 11 desktop. `HKLM\SOFTWARE` held 519,662 keys and 806,201 values. Both tools wrote to a file, not the screen.

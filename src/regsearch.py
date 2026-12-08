@@ -16,6 +16,7 @@ import hashlib
 import json
 import os
 import queue
+import re
 import sqlite3
 import sys
 import threading
@@ -1111,15 +1112,52 @@ def _size(n):
         n /= 1024
 
 
+def diff_lines(d):
+    """The lines a diff shows, as (sign, path, tail), registry and files apart,
+    each in path order: what print_diff prints and the window lists."""
+    lines = []
+    for p, n in collapse([p for p, _ in d["keys_added"]]):
+        lines.append(("+ KEY  ", p, f"   (+{n} subkeys inside)" if n else ""))
+    for p, n in collapse([p for p, _ in d["keys_removed"]]):
+        lines.append(("- KEY  ", p, f"   (+{n} subkeys inside)" if n else ""))
+    for p, name, text in d["vals_added"]:
+        lines.append(("+ VALUE", p, f"  ->  \"{name}\"" + (f" = {snippet(text, [], 100)}" if text else "")))
+    for p, name, text in d["vals_removed"]:
+        lines.append(("- VALUE", p, f"  ->  \"{name}\"" + (f" = {snippet(text, [], 100)}" if text else "")))
+    for p, name, old, new in d["vals_changed"]:
+        if old is None and new is None:
+            tail = "  (data changed)"
+        else:  # one side may have no text, when the value changed type (a string that became a number)
+            tail = (f"  {snippet(old, [], 60) if old is not None else '(not text)'}  =>  "
+                    f"{snippet(new, [], 60) if new is not None else '(not text)'}")
+        lines.append(("~ VALUE", p, f"  ->  \"{name}\"" + tail))
+    lines.sort(key=lambda x: (_pathkey(x[1]), x[0]))
+
+    sizes_a = {p: (s, isdir) for p, s, isdir in d["files_added"]}
+    sizes_r = {p: (s, isdir) for p, s, isdir in d["files_removed"]}
+    flines = []
+    for p, n in collapse([p for p, _, _ in d["files_added"]]):
+        s, isdir = sizes_a[p]
+        what = "DIR " if isdir == 1 else ("LINK" if isdir == 2 else "FILE")
+        flines.append((f"+ {what}", p, f"   (+{n} inside)" if n else ("" if isdir else f"   {_size(s)}")))
+    for p, n in collapse([p for p, _, _ in d["files_removed"]]):
+        s, isdir = sizes_r[p]
+        what = "DIR " if isdir == 1 else ("LINK" if isdir == 2 else "FILE")
+        flines.append((f"- {what}", p, f"   (+{n} inside)" if n else ""))
+    for p, old, new in d["files_changed"]:
+        flines.append(("~ FILE", p, f"   {_size(old)} => {_size(new)}"))
+    flines.sort(key=lambda x: (_pathkey(x[1]), x[0]))
+    return lines, flines
+
+
 def print_diff(d, limit=300):
     mo, mn = d["meta_old"], d["meta_new"]
     print(f"Before: {mo.get('created_text')}   After: {mn.get('created_text')}")
     if mo.get("roots") != mn.get("roots") or mo.get("folders") != mn.get("folders"):
         print("Note: these snapshots cover different keys or folders, so some lines only reflect that.")
     show = limit if limit and limit > 0 else 10 ** 9
+    lines, flines = diff_lines(d)
 
-    ka = collapse([p for p, _ in d["keys_added"]])
-    kr = collapse([p for p, _ in d["keys_removed"]])
     nva = sum(n for _, n in d["keys_added"])
     nvr = sum(n for _, n in d["keys_removed"])
     print()
@@ -1135,32 +1173,11 @@ def print_diff(d, limit=300):
         print("  Where:")
         for a, n in sorted(areas.items(), key=lambda x: -x[1])[:12]:
             print(f"    {n:>6}  {a}")
-    lines = []
-    for p, n in ka:
-        lines.append(("+ KEY  ", p, f"   (+{n} subkeys inside)" if n else ""))
-    for p, n in kr:
-        lines.append(("- KEY  ", p, f"   (+{n} subkeys inside)" if n else ""))
-    for p, name, text in d["vals_added"]:
-        lines.append(("+ VALUE", p, f"  ->  \"{name}\"" + (f" = {snippet(text, [], 100)}" if text else "")))
-    for p, name, text in d["vals_removed"]:
-        lines.append(("- VALUE", p, f"  ->  \"{name}\"" + (f" = {snippet(text, [], 100)}" if text else "")))
-    for p, name, old, new in d["vals_changed"]:
-        if old is None and new is None:
-            tail = "  (data changed)"
-        else:  # one side may have no text, when the value changed type (a string that became a number)
-            tail = (f"  {snippet(old, [], 60) if old is not None else '(not text)'}  =>  "
-                    f"{snippet(new, [], 60) if new is not None else '(not text)'}")
-        lines.append(("~ VALUE", p, f"  ->  \"{name}\"" + tail))
-    lines.sort(key=lambda x: (_pathkey(x[1]), x[0]))
     for sign, p, tail in lines[:show]:
         print(f"  {sign} {p}{tail}")
     if len(lines) > show:
         print(f"  ... and {len(lines) - show:,} more registry lines. --limit 0 shows them all.")
 
-    fa = collapse([p for p, _, _ in d["files_added"]])
-    fr = collapse([p for p, _, _ in d["files_removed"]])
-    sizes_a = {p: (s, isdir) for p, s, isdir in d["files_added"]}
-    sizes_r = {p: (s, isdir) for p, s, isdir in d["files_removed"]}
     print()
     print(f"FILES   added {len(d['files_added'])}, removed {len(d['files_removed'])}, changed {len(d['files_changed'])}")
     fareas = {}
@@ -1170,22 +1187,33 @@ def print_diff(d, limit=300):
         print("  Where:")
         for a, n in sorted(fareas.items(), key=lambda x: -x[1])[:12]:
             print(f"    {n:>6}  {a}")
-    flines = []
-    for p, n in fa:
-        s, isdir = sizes_a[p]
-        what = "DIR " if isdir == 1 else ("LINK" if isdir == 2 else "FILE")
-        flines.append((f"+ {what}", p, f"   (+{n} inside)" if n else ("" if isdir else f"   {_size(s)}")))
-    for p, n in fr:
-        s, isdir = sizes_r[p]
-        what = "DIR " if isdir == 1 else ("LINK" if isdir == 2 else "FILE")
-        flines.append((f"- {what}", p, f"   (+{n} inside)" if n else ""))
-    for p, old, new in d["files_changed"]:
-        flines.append(("~ FILE", p, f"   {_size(old)} => {_size(new)}"))
-    flines.sort(key=lambda x: (_pathkey(x[1]), x[0]))
     for sign, p, tail in flines[:show]:
         print(f"  {sign} {p}{tail}")
     if len(flines) > show:
         print(f"  ... and {len(flines) - show:,} more file lines. --limit 0 shows them all.")
+
+
+def list_snapshots():
+    """Every snapshot in the data folder, by name: [(name, path, meta)].
+    filesearch's indexes (files-C.db) share the folder and are left out, as is
+    anything that is not a snapshot."""
+    out = []
+    try:
+        names = sorted(os.listdir(DATA_DIR), key=str.lower)
+    except OSError:
+        return out
+    for n in names:
+        base, ext = os.path.splitext(n)
+        if ext.lower() != ".db" or re.fullmatch(r"files-[A-Za-z]", base):
+            continue
+        path = os.path.join(DATA_DIR, n)
+        try:
+            meta = _read_snapshot_meta(path)
+        except sqlite3.Error:
+            continue
+        if "created" in meta:
+            out.append((base, path, meta))
+    return out
 
 
 # --------------------------------------------------------------------------

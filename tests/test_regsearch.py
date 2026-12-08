@@ -385,6 +385,44 @@ class SnapshotDiffTests(unittest.TestCase):
         self.assertIn('"b"  was text  =>  (not text)', text)
         self.assertIn('"c"  (data changed)', text)
 
+    def test_diff_lines_are_what_print_diff_prints(self):
+        # The window lists the same lines the command prints, sign, path and tail apart.
+        d = {"meta_old": {}, "meta_new": {}, "keys_removed": [], "vals_removed": [], "files_removed": [],
+             "keys_added": [(r"HKCU\Software\New", 0), (r"HKCU\Software\New\Sub", 0)],
+             "vals_added": [(r"HKCU\Software\Run", "Go", "C:\\go.exe")],
+             "vals_changed": [(r"HKCU\Software\X", "a", None, "now text")],
+             "files_added": [("C:\\T\\dir", 0, 1), ("C:\\T\\dir\\f.txt", 5, 0), ("C:\\T\\big.bin", 2048, 0)],
+             "files_changed": [("C:\\T\\c.ini", 3, 7)]}
+        reg, files = rs.diff_lines(d)
+        self.assertEqual(reg, [("+ KEY  ", r"HKCU\Software\New", "   (+1 subkeys inside)"),
+                               ("+ VALUE", r"HKCU\Software\Run", '  ->  "Go" = C:\\go.exe'),
+                               ("~ VALUE", r"HKCU\Software\X", '  ->  "a"  (not text)  =>  now text')])
+        self.assertEqual(files, [("+ FILE", "C:\\T\\big.bin", "   2.0 KB"), ("~ FILE", "C:\\T\\c.ini", "   3 B => 7 B"),
+                                 ("+ DIR ", "C:\\T\\dir", "   (+1 inside)")])
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rs.print_diff(d)
+        for sign, path, tail in reg + files:
+            self.assertIn(f"  {sign} {path}{tail}\n", out.getvalue())
+
+    def test_snapshots_are_listed_by_name_and_file_indexes_left_out(self):
+        saved = rs.DATA_DIR
+        rs.DATA_DIR = self.dir
+        try:
+            self.snap("before", sample_tree(), folders=[])
+            self.snap("index", sample_tree(), folders=[])
+            with open(os.path.join(self.dir, "files-C.db"), "wb") as f:   # filesearch's index lives here too
+                f.write(b"")
+            with open(os.path.join(self.dir, "broken.db"), "wb") as f:
+                f.write(b"not a database")
+            snaps = rs.list_snapshots()
+            self.assertEqual([name for name, _, _ in snaps], ["before", "index"])
+            name, path, meta = snaps[0]
+            self.assertEqual(path, os.path.join(self.dir, "before.db"))
+            self.assertEqual(meta["keys"], 13)
+        finally:
+            rs.DATA_DIR = saved
+
     def test_snapshot_on_a_network_path_opens(self):
         import sqlite3
         a = self.snap("a", sample_tree())

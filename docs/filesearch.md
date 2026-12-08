@@ -12,7 +12,7 @@ Finds any file or folder on a drive by name, in about 0.01 s, without walking th
 | `*` and `?` match the whole name, as in Explorer (`[` is a plain character) | `filesearch *.gguf` |
 | Only inside one folder | `filesearch --in C:\Tools regsearch` |
 | Show every match, not just the first 500 | `filesearch --limit 0 python` |
-| Search-as-you-type window for a folder | `filesearch here C:\Tools` |
+| The Sonar window, opened on a folder | `filesearch here C:\Tools` |
 | The same in the console (type, press Enter) | `filesearch here --console C:\Tools` |
 | Save just the paths to a file (the summary still shows on screen) | `filesearch *.gguf > models.txt` |
 | Also show how long catching up took, and peak memory | `filesearch --stats notepad.exe` |
@@ -42,18 +42,22 @@ So there is one optional piece that runs without you. `filesearch keep-current o
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="window-dark.png">
-  <img src="window.png" alt="The filesearch window searching C:\Windows for notepad.exe">
+  <img src="window.png" alt="The Sonar window's Files tab searching C:\Windows for notepad.exe">
 </picture>
+
+The window has three tabs along the top: **Files**, **Registry** and **Clean room**. The other two are regsearch and cleanroom in the window, described in [regsearch.md](regsearch.md#in-the-window) and [cleanroom.md](cleanroom.md#in-the-window). This section is about Files.
 
 Results change as you type. The window follows the Windows light or dark setting: deep navy with matches in green when Windows is dark, white and pale blue with matches marked in orange when it is light. Under the search box, **All of C:** and **Only C:\Windows** (or whichever folder it was opened on) switch between the whole drive and that folder, and **Every word must match** finds only names that hold all the words, like `--all`. The line at the bottom says when the index last caught up.
 
-When a search inside a folder finds nothing, the window offers to search the whole drive in one click. When the index has a blind spot (see [Staying current](#staying-current)), a banner above the results names the time it covers, and its **Rebuild index** button rebuilds the index in about 30 s once you approve the Windows prompt. On the very first run, with no index yet, the window asks before building one.
+The arrow beside **All of C:** (or Alt+Down) lists the PC's fixed drives, each with its file system and how fresh its index is, and picking one searches it. A drive with no index yet offers to build one, which takes one Windows prompt and about 30 s. A drive Sonar can't search says why: one that isn't NTFS (FAT32 or exFAT) has no file table to read, and one locked with BitLocker has to be unlocked first.
+
+When a search inside a folder finds nothing, the window offers to search the whole drive in one click. When the index has a blind spot (see [Staying current](#staying-current)), a banner above the results names the time it covers, and its **Rebuild index** button rebuilds the index in about 30 s once you approve the Windows prompt. While it runs, the button becomes a bar that fills as the file table is read, with the count of files and folders under it, and says Done when the index is whole again. If a build fails, the window says why, in place of the results. On the very first run, with no index yet, the window offers to build one and waits for you to say so.
 
 While the window gets ready, a small animation plays: a sonar ping when Windows is dark, a bobbing buoy when it is light. A search that finds nothing shows a radar sweep or two rolling waves. They all stand still when the Windows setting **Animation effects** (Settings, Accessibility, Visual effects) is off.
 
 The window brings its own fonts in `src\fonts`: Space Grotesk and JetBrains Mono when Windows is dark, Bricolage Grotesque and Inter Tight when it is light. All four are under the SIL Open Font License, and each one's license text sits next to it. They are loaded for this window only (`AddFontResourceEx` with its private flag), so nothing is installed and no other program sees them. If one is missing, the window uses a font that comes with Windows instead: Bahnschrift, Segoe UI, Cascadia Mono or Consolas.
 
-Press **Ctrl+Alt+F** anywhere to open it for the whole of C:, or right-click a folder and choose "Fast search here" to start inside that folder. Pressing the shortcut again while the window is open brings that window to the front instead of opening a second one.
+Press **Ctrl+Alt+F** anywhere to open it for the whole system drive (usually C:), or right-click a folder and choose "Fast search here" to start inside that folder. Pressing the shortcut again while the window is open brings that window to the front instead of opening a second one.
 
 | Key | What it does |
 |---|---|
@@ -62,6 +66,9 @@ Press **Ctrl+Alt+F** anywhere to open it for the whole of C:, or right-click a f
 | Ctrl+Enter | open it |
 | Ctrl+Shift+C | copy its full path |
 | Esc | clear the box, or close the window when it is already empty |
+| Alt+Down | list the PC's drives |
+| Ctrl+1, Ctrl+2, Ctrl+3 | switch to Files, Registry or Clean room |
+| Ctrl+Tab, Ctrl+Shift+Tab | the next or the previous tab |
 | Right-click a result | the same choices in a menu |
 
 The search runs on its own thread with its own SQLite connection, so the box never waits for it. It starts 60 ms after the last key. If a new key arrives while a search is still running (only possible with 1 or 2 letters), that search is interrupted and only the newest counts. Results cross back to Tk's thread through a queue that the window polls, because Tk may only be touched from its own thread. Before a search the window replays the change journal, at most every 2 s, so a file saved a moment ago shows up. It uses about 43 MB when it opens and 58 to 67 MB once a few searches have loaded their icons (working set, measured on C:), and nothing once closed.

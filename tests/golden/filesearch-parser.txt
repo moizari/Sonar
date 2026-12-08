@@ -1,0 +1,29 @@
+argv x
+  {"choices": null, "default": "'==SUPPRESS=='", "dest": "help", "flags": ["-h", "--help"], "hidden": false, "kind": "_HelpAction", "metavar": null, "nargs": 0, "required": false, "type": null}
+  {"choices": null, "default": "None", "dest": "terms", "flags": [], "hidden": false, "kind": "_StoreAction", "metavar": "WORD", "nargs": "*", "required": null, "type": null}
+  {"choices": null, "default": "None", "dest": "in_folder", "flags": ["--in"], "hidden": false, "kind": "_StoreAction", "metavar": "FOLDER", "nargs": null, "required": false, "type": null}
+  {"choices": null, "default": "None", "dest": "drive", "flags": ["--drive"], "hidden": false, "kind": "_StoreAction", "metavar": "D:", "nargs": null, "required": false, "type": null}
+  {"choices": null, "default": "False", "dest": "all", "flags": ["--all"], "hidden": false, "kind": "_StoreTrueAction", "metavar": null, "nargs": 0, "required": false, "type": null}
+  {"choices": null, "default": "500", "dest": "limit", "flags": ["--limit"], "hidden": false, "kind": "_StoreAction", "metavar": "N", "nargs": null, "required": false, "type": "int"}
+  {"choices": null, "default": "False", "dest": "no_update", "flags": ["--no-update"], "hidden": false, "kind": "_StoreTrueAction", "metavar": null, "nargs": 0, "required": false, "type": null}
+  {"choices": null, "default": "False", "dest": "stats", "flags": ["--stats"], "hidden": false, "kind": "_StoreTrueAction", "metavar": null, "nargs": 0, "required": false, "type": null}
+argv build
+  {"choices": null, "default": "'==SUPPRESS=='", "dest": "help", "flags": ["-h", "--help"], "hidden": false, "kind": "_HelpAction", "metavar": null, "nargs": 0, "required": false, "type": null}
+  {"choices": null, "default": "'C:'", "dest": "drive", "flags": ["--drive"], "hidden": false, "kind": "_StoreAction", "metavar": null, "nargs": null, "required": false, "type": null}
+argv info
+  {"choices": null, "default": "'==SUPPRESS=='", "dest": "help", "flags": ["-h", "--help"], "hidden": false, "kind": "_HelpAction", "metavar": null, "nargs": 0, "required": false, "type": null}
+  {"choices": null, "default": "'C:'", "dest": "drive", "flags": ["--drive"], "hidden": false, "kind": "_StoreAction", "metavar": null, "nargs": null, "required": false, "type": null}
+argv here
+  {"choices": null, "default": "'==SUPPRESS=='", "dest": "help", "flags": ["-h", "--help"], "hidden": false, "kind": "_HelpAction", "metavar": null, "nargs": 0, "required": false, "type": null}
+  {"choices": null, "default": "None", "dest": "folder", "flags": [], "hidden": false, "kind": "_StoreAction", "metavar": "FOLDER", "nargs": null, "required": null, "type": null}
+  {"choices": null, "default": "False", "dest": "console", "flags": ["--console"], "hidden": false, "kind": "_StoreTrueAction", "metavar": null, "nargs": 0, "required": false, "type": null}
+argv shell-install
+  {"choices": null, "default": "'==SUPPRESS=='", "dest": "help", "flags": ["-h", "--help"], "hidden": false, "kind": "_HelpAction", "metavar": null, "nargs": 0, "required": false, "type": null}
+argv shell-uninstall
+  {"choices": null, "default": "'==SUPPRESS=='", "dest": "help", "flags": ["-h", "--help"], "hidden": false, "kind": "_HelpAction", "metavar": null, "nargs": 0, "required": false, "type": null}
+argv catch-up
+  {"choices": null, "default": "'==SUPPRESS=='", "dest": "help", "flags": ["-h", "--help"], "hidden": false, "kind": "_HelpAction", "metavar": null, "nargs": 0, "required": false, "type": null}
+  {"choices": null, "default": "'C:'", "dest": "drive", "flags": ["--drive"], "hidden": false, "kind": "_StoreAction", "metavar": null, "nargs": null, "required": false, "type": null}
+argv keep-current
+  {"choices": null, "default": "'==SUPPRESS=='", "dest": "help", "flags": ["-h", "--help"], "hidden": false, "kind": "_HelpAction", "metavar": null, "nargs": 0, "required": false, "type": null}
+  {"choices": ["on", "off", "status"], "default": "None", "dest": "action", "flags": [], "hidden": false, "kind": "_StoreAction", "metavar": null, "nargs": null, "required": null, "type": null}

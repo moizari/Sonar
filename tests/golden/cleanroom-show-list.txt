@@ -1,0 +1,34 @@
+exit: 0
+--- stdout
+20261201-100000-pip-install-spandrel   recorded      5 file changes, 3 registry changes, shadow copy kept   pip install spandrel
+20261202-100000-winget   undone        0 file changes, 0 registry changes, no shadow copy   winget install "x y"
+--- stderr
+exit: 0
+--- stdout
+20261201-100000-pip-install-spandrel   recorded   started <STARTED>   exit code 0
+Command: pip install spandrel   (in C:\Users\alex)
+Files: 3 created, 1 changed, 1 deleted.   Registry: 1 key created, 1 value added, 1 value changed.
+  + C:\py\site-packages\spandrel   (+2 inside)
+  ~ C:\Users\alex\AppData\Local\pip\selfcheck.json
+  - C:\Users\alex\AppData\Local\Temp\wheel.lock
+  ~ VALUE HKCU\Environment  ->  "Path"
+  + KEY  HKCU\Software\Spandrel
+  + VALUE HKCU\Software\Spandrel  ->  "Version"
+Can't be undone (1):
+  ! C:\Temp\link: a symlink or junction was removed
+
+Processes recorded: python.exe, pip.exe
+Left out: 2 changes to a key or file the trace could not name (often Windows' own note of which programs ran).
+--- stderr
+exit: 0
+--- stdout
+20261202-100000-winget   undone   started <STARTED>   exit code 0
+Command: winget install "x y"   (in C:\Users\alex)
+Files: 0 created, 0 changed, 0 deleted.   Registry: no changes.
+
+Processes recorded: python.exe, pip.exe
+Left out: 2 changes to a key or file the trace could not name (often Windows' own note of which programs ran).
+--- stderr
+exit: SystemExit('No session called nope. See: cleanroom list')
+--- stdout
+--- stderr

@@ -1,16 +1,22 @@
 # <img src="docs/icon.png" width="40" alt=""> Sonar
 
-Three small Windows tools for finding where things are on a PC, and for putting things back the way they were.
+[![CI](https://github.com/moizari/Sonar/actions/workflows/ci.yml/badge.svg)](https://github.com/moizari/Sonar/actions/workflows/ci.yml)
+[![Release](docs/badges/release.svg)](https://github.com/moizari/Sonar/releases/latest)
+[![License: MIT](docs/badges/license.svg)](LICENSE)
+
+All-in-one Windows tools to find where things are on a PC, and to put things back the way they were.
 
 - **regsearch** searches the whole registry for several words in one pass, 15 to 44 times faster than `reg query`. It also snapshots the registry and common folders and compares two snapshots, to show what an install or uninstall really left behind. It never writes to the registry.
 - **cleanroom** runs one command (an installer, a `pip install`) under a kernel trace and records exactly which files and registry entries it changed. It can undo every one of those changes from a shadow copy, then check that nothing was missed.
-- **filesearch** finds any file or folder on a drive by name in about 0.01 s, from an index built off the NTFS file table and kept current by the change journal. It has a search-as-you-type window that opens with Ctrl+Alt+F, follows the Windows light or dark setting and shows the same icons Explorer does, and a "Fast search here" right-click entry.
+- **filesearch** finds any file or folder on a drive by name in about 0.01 s, from an index built off the NTFS file table and kept current by the change journal.
+
+All three also live in one window, with a tab for each. **Files** searches as you type, on the system drive or any other NTFS drive. **Registry** searches the registry, takes snapshots and compares them, and opens Registry Editor at any key it finds. **Clean room** records a command in a console inside the window, so you can answer its questions there, then lists what it changed and can undo it. The window opens with Ctrl+Alt+F or from a "Fast search here" right-click entry, follows the Windows light or dark setting, and shows the same icons Explorer does. The commands work exactly as they do without it.
 
 Plain Python, standard library only. Nothing to install, no service, and nothing running in the background between commands.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/window-dark.png">
-  <img src="docs/window.png" alt="The filesearch window searching C:\Windows for notepad.exe">
+  <img src="docs/window.png" alt="The Sonar window's Files tab searching C:\Windows for notepad.exe">
 </picture>
 
 ## Why
@@ -38,7 +44,7 @@ cd Sonar
 # files
 .\filesearch.cmd build                         # once; asks for administrator rights
 .\filesearch.cmd notepad.exe
-.\filesearch.cmd here C:\Tools                 # search-as-you-type window
+.\filesearch.cmd here C:\Tools                 # the Sonar window, opened on a folder
 .\filesearch.cmd shell-install                 # optional: Ctrl+Alt+F and a right-click entry
 ```
 
@@ -85,7 +91,10 @@ src/
   cleanroom.py          record and undo one command
   etw.py                reads ETW trace files (used by cleanroom)
   filesearch.py         file index, change journal, right-click entry
-  filesearch_window.py  the search-as-you-type window
+  filesearch_window.py  the Sonar window, its tabs and the Files tab
+  regsearch_window.py   the Registry tab
+  cleanroom_window.py   the Clean room tab
+  console.py            a console inside the window (ConPTY), for the Clean room tab
   shellicon.py          the icon Windows shows for a file, as a PNG
   sonar.ico             icon for the window and the right-click entry
   fonts/                the window's four fonts, with their licenses
@@ -101,6 +110,8 @@ python -m unittest discover tests
 ```
 
 Most tests run against fakes: a registry held in a dict, file-table and change-journal records built in memory, and a small made-up drive. They cover matching, snapshot diffs, rebuilding key names from trace events, journal replay (renames, moves, deletes, hard links, and a journal that has moved past the index), and searching through the full-text index against a plain scan. A few use the real machine without changing it: they read part of the real registry, read the real change journal, and add and remove a test key under `HKCU\Software\sonar-selftest`. One test fails if `regsearch.py` ever calls a registry function that writes.
+
+The window's tests open it hidden, on the same fakes, and drive each tab the way a click or a key would. In the Clean room tab's tests the elevated helper and the command's console are stand-ins, so nothing asks for administrator rights. The commands' own output and exit codes are pinned by tests, so the window can't change them.
 
 ## Limits
 

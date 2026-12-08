@@ -1,0 +1,89 @@
+exit: 1
+--- stdout
+Undo session 20261201-100000-pip-install-spandrel: pip install spandrel
+These 5 steps will run, and nothing else:
+  remove folder   C:\py\site-packages\spandrel
+  restore         C:\Users\alex\AppData\Local\pip\selfcheck.json  [!] changed since the session
+  restore         C:\Users\alex\AppData\Local\Temp\wheel.lock
+  remove key      HKCU\Software\Spandrel
+  restore value   HKCU\Environment  ->  "Path"  (it was REG_EXPAND_SZ)
+
+WARNING: 1 of these changed after the session ended. Undoing them loses those later changes (the current version is kept in the session's undo-backup folder).
+
+Anything removed or overwritten is first kept in <SESSIONS>\20261201-100000-pip-install-spandrel\undo-backup
+Type yes to undo: Nothing done.
+--- stderr
+exit: 1
+--- stdout
+Undo session 20261201-100000-pip-install-spandrel: pip install spandrel
+These 5 steps will run, and nothing else:
+  remove folder   C:\py\site-packages\spandrel
+  restore         C:\Users\alex\AppData\Local\pip\selfcheck.json  [!] changed since the session
+  restore         C:\Users\alex\AppData\Local\Temp\wheel.lock
+  remove key      HKCU\Software\Spandrel
+  restore value   HKCU\Environment  ->  "Path"  (it was REG_EXPAND_SZ)
+
+WARNING: 1 of these changed after the session ended. Undoing them loses those later changes (the current version is kept in the session's undo-backup folder).
+
+Anything removed or overwritten is first kept in <SESSIONS>\20261201-100000-pip-install-spandrel\undo-backup
+
+Undo: 2 of 3 steps done.
+  note: restore C:\Users\alex\AppData\Local\pip\selfcheck.json: kept today's copy in undo-backup
+  FAILED: remove key HKCU\Software\Spandrel: Access is denied
+
+Verify session 20261201-100000-pip-install-spandrel (recorded): 8 recorded changes checked in <N> s, leftovers looked for in <N> s (from the change journal).
+1 not back to how they were:
+  HKCU\Software\Spandrel still there
+Born in the usual leftover places (pip and uv caches, .cache, NVIDIA ComputeCache, %TEMP%, Python folders) during the session but not in its record (made by another program, or missed by the trace; left alone): 1
+  C:\Users\alex\.cache\spandrel   (+3 inside)
+To see everything created anywhere on C: in that time (by any program): cleanroom verify --everywhere
+--- stderr
+exit: 1
+--- stdout
+Undo session 20261201-100000-pip-install-spandrel: pip install spandrel
+These 5 steps will run, and nothing else:
+  remove folder   C:\py\site-packages\spandrel
+  restore         C:\Users\alex\AppData\Local\pip\selfcheck.json  [!] changed since the session
+  restore         C:\Users\alex\AppData\Local\Temp\wheel.lock
+  remove key      HKCU\Software\Spandrel
+  restore value   HKCU\Environment  ->  "Path"  (it was REG_EXPAND_SZ)
+
+WARNING: 1 of these changed after the session ended. Undoing them loses those later changes (the current version is kept in the session's undo-backup folder).
+
+Anything removed or overwritten is first kept in <SESSIONS>\20261201-100000-pip-install-spandrel\undo-backup
+
+Undo: 2 of 3 steps done.
+  note: restore C:\Users\alex\AppData\Local\pip\selfcheck.json: kept today's copy in undo-backup
+  FAILED: remove key HKCU\Software\Spandrel: Access is denied
+
+Verify session 20261201-100000-pip-install-spandrel (recorded): 8 recorded changes checked in <N> s, leftovers looked for in <N> s (from the change journal).
+1 not back to how they were:
+  HKCU\Software\Spandrel still there
+Born in the usual leftover places (pip and uv caches, .cache, NVIDIA ComputeCache, %TEMP%, Python folders) during the session but not in its record (made by another program, or missed by the trace; left alone): 1
+  C:\Users\alex\.cache\spandrel   (+3 inside)
+To see everything created anywhere on C: in that time (by any program): cleanroom verify --everywhere
+--- stderr
+exit: 1
+--- stdout
+Verify session 20261201-100000-pip-install-spandrel (recorded): 8 recorded changes checked in <N> s, leftovers looked for in <N> s (from the change journal).
+1 not back to how they were:
+  HKCU\Software\Spandrel still there
+Born anywhere on C: during the session but not in its record (made by another program, or missed by the trace; left alone): 1
+  C:\Users\alex\.cache\spandrel   (+3 inside)
+--- stderr
+exit: 0
+--- stdout
+Keeping the changes of 20261201-100000-pip-install-spandrel and deleting its shadow copy (needs administrator rights).
+Done.
+--- stderr
+exit: 1
+--- stdout
+Keeping the changes of 20261201-100000-pip-install-spandrel and deleting its shadow copy (needs administrator rights).
+You said no to the administrator prompt, so nothing was done.
+--- stderr
+exit: 0
+--- stdout
+Verify session 20261201-100000-pip-install-spandrel (recorded): 8 recorded changes checked in <N> s, leftovers looked for in <N> s (by walking the folders).
+All recorded changes are reverted.
+Nothing new in the usual leftover places (pip and uv caches, .cache, NVIDIA ComputeCache, %TEMP%, Python folders) from the session window.
+--- stderr

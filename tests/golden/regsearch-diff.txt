@@ -1,0 +1,80 @@
+exit: None
+--- stdout
+Before: 2026-12-05 19:23:00   After: 2026-12-05 21:05:00
+
+REGISTRY   keys added 2, removed 1   |   values added 1, removed 1, changed 3   (plus 3 values inside added keys, 0 inside removed keys)
+  Where:
+         2  HKCU\Software\Microsoft\Windows
+         2  HKCU\Software\X
+         1  HKCU\Software\NewApp
+         1  HKCU\Software\NewApp\Settings
+         1  HKCU\Software\Old
+         1  HKCU\Software\Multi
+  + VALUE HKCU\Software\Microsoft\Windows\Run  ->  "Added" = C:\added.exe
+  ~ VALUE HKCU\Software\Microsoft\Windows\Run  ->  "Updater"  u.exe --quiet  =>  u.exe --silent
+  - VALUE HKCU\Software\Multi  ->  "Paths" = C:\a | D:\b
+  + KEY   HKCU\Software\NewApp   (+1 subkeys inside)
+  - KEY   HKCU\Software\Old
+  ~ VALUE HKCU\Software\X  ->  "Plain"  (not text)  =>  1
+  ~ VALUE HKCU\Software\X  ->  "Bin"  (data changed)
+
+FILES   added 4, removed 1, changed 1
+  Where:
+         1  C:\Tools\new
+         1  C:\Tools\new\a.txt
+         1  C:\Tools\link
+         1  C:\Tools\big.bin
+         1  C:\Tools\gone.txt
+         1  C:\Tools\config.ini
+  + FILE C:\Tools\big.bin   3.3 MB
+  ~ FILE C:\Tools\config.ini   3 B => 7 B
+  - FILE C:\Tools\gone.txt
+  + LINK C:\Tools\link
+  + DIR  C:\Tools\new   (+1 inside)
+--- stderr
+exit: None
+--- stdout
+Before: 2026-12-05 19:23:00   After: 2026-12-05 21:05:00
+
+REGISTRY   keys added 2, removed 1   |   values added 1, removed 1, changed 3   (plus 3 values inside added keys, 0 inside removed keys)
+  Where:
+         2  HKCU\Software\Microsoft\Windows
+         2  HKCU\Software\X
+         1  HKCU\Software\NewApp
+         1  HKCU\Software\NewApp\Settings
+         1  HKCU\Software\Old
+         1  HKCU\Software\Multi
+  + VALUE HKCU\Software\Microsoft\Windows\Run  ->  "Added" = C:\added.exe
+  ~ VALUE HKCU\Software\Microsoft\Windows\Run  ->  "Updater"  u.exe --quiet  =>  u.exe --silent
+  ... and 5 more registry lines. --limit 0 shows them all.
+
+FILES   added 4, removed 1, changed 1
+  Where:
+         1  C:\Tools\new
+         1  C:\Tools\new\a.txt
+         1  C:\Tools\link
+         1  C:\Tools\big.bin
+         1  C:\Tools\gone.txt
+         1  C:\Tools\config.ini
+  + FILE C:\Tools\big.bin   3.3 MB
+  ~ FILE C:\Tools\config.ini   3 B => 7 B
+  ... and 3 more file lines. --limit 0 shows them all.
+--- stderr
+exit: None
+--- stdout
+Before: 2026-12-05 19:23:00   After: 2026-12-05 21:05:00
+
+REGISTRY   keys added 0, removed 0   |   values added 0, removed 0, changed 0   (plus 0 values inside added keys, 0 inside removed keys)
+
+FILES   added 4, removed 0, changed 1
+  Where:
+         1  C:\Tools\new
+         1  C:\Tools\new\a.txt
+         1  C:\Tools\link
+         1  C:\Tools\big.bin
+         1  C:\Tools\config.ini
+  + FILE C:\Tools\big.bin   3.3 MB
+  ~ FILE C:\Tools\config.ini   3 B => 7 B
+  + LINK C:\Tools\link
+  + DIR  C:\Tools\new   (+1 inside)
+--- stderr

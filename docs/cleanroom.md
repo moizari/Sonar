@@ -29,6 +29,14 @@ Recording uses two things only an administrator can start: kernel event tracing 
 
 Only a small helper process runs elevated. The recorded command runs as the current user, exactly as if it had been typed, so it can't do more than it normally could.
 
+## In the window
+
+The Sonar window's **Clean room** tab does the same, with a console of its own. Type the command and press **Record**. Under the box, **Runs in** picks the folder it runs in (your user folder unless you change it) and **+ drive** adds other drives to the shadow copy, like `--drive`. Windows asks for administrator rights once, then the command runs in a console inside the tab, as you, so an installer's questions can be answered there (Ctrl+V pastes). **Stop recording** ends the command and everything it started, as Ctrl+C does at `cleanroom run`, and keeps what happened until then. Everything the command printed is kept as `output.txt` in the session folder.
+
+When it ends, the tab shows what the command changed, as `show` does, and Enter on a line opens it: Explorer for a file, Registry Editor for a key. **Undo…** lists every step first and marks any that changed since the session, and nothing runs until a second click. Afterwards it checks the result, as `verify` does. **Keep changes** deletes the shadow copy after asking, like `accept`. Every session is listed with whether it still holds a shadow copy. Closing the window during a recording asks first, and the record then stops there.
+
+The console is a Windows pseudo console (ConPTY, Windows 10 1809 and later), read by `console.py`. The command is started suspended inside cleanroom's job object, exactly as `cleanroom run` starts it, so the record is the same either way.
+
 ## How it works
 
 1. **Before.** The helper flushes the registry hives to disk, then takes a shadow copy of C: (about 8 s). Without the flush, a key changed a couple of seconds earlier could still read back with its old value from the shadow copy, because Windows writes recent changes to the hive files later.

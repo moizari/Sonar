@@ -1,0 +1,36 @@
+{"choices": null, "default": "'==SUPPRESS=='", "dest": "help", "flags": ["-h", "--help"], "hidden": false, "kind": "_HelpAction", "metavar": null, "nargs": 0, "required": false, "type": null}
+command diff
+  {"choices": null, "default": "'==SUPPRESS=='", "dest": "help", "flags": ["-h", "--help"], "hidden": false, "kind": "_HelpAction", "metavar": null, "nargs": 0, "required": false, "type": null}
+  {"choices": null, "default": "None", "dest": "old", "flags": [], "hidden": false, "kind": "_StoreAction", "metavar": "BEFORE", "nargs": null, "required": null, "type": null}
+  {"choices": null, "default": "None", "dest": "new", "flags": [], "hidden": false, "kind": "_StoreAction", "metavar": "AFTER", "nargs": "?", "required": null, "type": null}
+  {"choices": null, "default": "[]", "dest": "grep", "flags": ["--grep"], "hidden": false, "kind": "_AppendAction", "metavar": "WORD", "nargs": null, "required": false, "type": null}
+  {"choices": null, "default": "[]", "dest": "ignore", "flags": ["--ignore"], "hidden": false, "kind": "_AppendAction", "metavar": "WORD", "nargs": null, "required": false, "type": null}
+  {"choices": null, "default": "300", "dest": "limit", "flags": ["--limit"], "hidden": false, "kind": "_StoreAction", "metavar": "N", "nargs": null, "required": false, "type": "int"}
+  {"choices": null, "default": null, "dest": "jobs", "flags": ["--jobs"], "hidden": false, "kind": "_StoreAction", "metavar": "N", "nargs": null, "required": false, "type": "worker_count"}
+command index
+  {"choices": null, "default": "'==SUPPRESS=='", "dest": "help", "flags": ["-h", "--help"], "hidden": false, "kind": "_HelpAction", "metavar": null, "nargs": 0, "required": false, "type": null}
+  {"choices": null, "default": "None", "dest": "root", "flags": ["--root"], "hidden": false, "kind": "_AppendAction", "metavar": "KEY", "nargs": null, "required": false, "type": null}
+  {"choices": null, "default": "None", "dest": "folder", "flags": ["--folder"], "hidden": false, "kind": "_AppendAction", "metavar": "FOLDER", "nargs": null, "required": false, "type": null}
+  {"choices": null, "default": "False", "dest": "no_files", "flags": ["--no-files"], "hidden": false, "kind": "_StoreTrueAction", "metavar": null, "nargs": 0, "required": false, "type": null}
+  {"choices": null, "default": null, "dest": "jobs", "flags": ["--jobs"], "hidden": false, "kind": "_StoreAction", "metavar": "N", "nargs": null, "required": false, "type": "worker_count"}
+command info
+  {"choices": null, "default": "'==SUPPRESS=='", "dest": "help", "flags": ["-h", "--help"], "hidden": false, "kind": "_HelpAction", "metavar": null, "nargs": 0, "required": false, "type": null}
+  {"choices": null, "default": "'index'", "dest": "file", "flags": [], "hidden": false, "kind": "_StoreAction", "metavar": "NAME", "nargs": "?", "required": null, "type": null}
+command search
+  {"choices": null, "default": "'==SUPPRESS=='", "dest": "help", "flags": ["-h", "--help"], "hidden": false, "kind": "_HelpAction", "metavar": null, "nargs": 0, "required": false, "type": null}
+  {"choices": null, "default": "None", "dest": "terms", "flags": [], "hidden": false, "kind": "_StoreAction", "metavar": "WORD", "nargs": "+", "required": null, "type": null}
+  {"choices": null, "default": "False", "dest": "keys_only", "flags": ["--keys-only"], "hidden": false, "kind": "_StoreTrueAction", "metavar": null, "nargs": 0, "required": false, "type": null}
+  {"choices": null, "default": "False", "dest": "names", "flags": ["--names"], "hidden": false, "kind": "_StoreTrueAction", "metavar": null, "nargs": 0, "required": false, "type": null}
+  {"choices": null, "default": "False", "dest": "binary", "flags": ["--binary"], "hidden": false, "kind": "_StoreTrueAction", "metavar": null, "nargs": 0, "required": false, "type": null}
+  {"choices": null, "default": "None", "dest": "root", "flags": ["--root"], "hidden": false, "kind": "_AppendAction", "metavar": "KEY", "nargs": null, "required": false, "type": null}
+  {"choices": null, "default": "False", "dest": "index", "flags": ["--index"], "hidden": false, "kind": "_StoreTrueAction", "metavar": null, "nargs": 0, "required": false, "type": null}
+  {"choices": null, "default": "False", "dest": "live", "flags": ["--live"], "hidden": true, "kind": "_StoreTrueAction", "metavar": null, "nargs": 0, "required": false, "type": null}
+  {"choices": null, "default": null, "dest": "jobs", "flags": ["--jobs"], "hidden": false, "kind": "_StoreAction", "metavar": "N", "nargs": null, "required": false, "type": "worker_count"}
+  {"choices": null, "default": "500", "dest": "limit", "flags": ["--limit"], "hidden": false, "kind": "_StoreAction", "metavar": "N", "nargs": null, "required": false, "type": "int"}
+command snap
+  {"choices": null, "default": "'==SUPPRESS=='", "dest": "help", "flags": ["-h", "--help"], "hidden": false, "kind": "_HelpAction", "metavar": null, "nargs": 0, "required": false, "type": null}
+  {"choices": null, "default": "None", "dest": "file", "flags": [], "hidden": false, "kind": "_StoreAction", "metavar": "NAME", "nargs": null, "required": null, "type": null}
+  {"choices": null, "default": "None", "dest": "root", "flags": ["--root"], "hidden": false, "kind": "_AppendAction", "metavar": "KEY", "nargs": null, "required": false, "type": null}
+  {"choices": null, "default": "None", "dest": "folder", "flags": ["--folder"], "hidden": false, "kind": "_AppendAction", "metavar": "FOLDER", "nargs": null, "required": false, "type": null}
+  {"choices": null, "default": "False", "dest": "no_files", "flags": ["--no-files"], "hidden": false, "kind": "_StoreTrueAction", "metavar": null, "nargs": 0, "required": false, "type": null}
+  {"choices": null, "default": null, "dest": "jobs", "flags": ["--jobs"], "hidden": false, "kind": "_StoreAction", "metavar": "N", "nargs": null, "required": false, "type": "worker_count"}

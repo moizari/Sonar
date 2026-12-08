@@ -1,0 +1,24 @@
+{"choices": null, "default": "'==SUPPRESS=='", "dest": "help", "flags": ["-h", "--help"], "hidden": false, "kind": "_HelpAction", "metavar": null, "nargs": 0, "required": false, "type": null}
+command accept
+  {"choices": null, "default": "'==SUPPRESS=='", "dest": "help", "flags": ["-h", "--help"], "hidden": false, "kind": "_HelpAction", "metavar": null, "nargs": 0, "required": false, "type": null}
+  {"choices": null, "default": "None", "dest": "session", "flags": [], "hidden": false, "kind": "_StoreAction", "metavar": "SESSION", "nargs": "?", "required": null, "type": null}
+command list
+  {"choices": null, "default": "'==SUPPRESS=='", "dest": "help", "flags": ["-h", "--help"], "hidden": false, "kind": "_HelpAction", "metavar": null, "nargs": 0, "required": false, "type": null}
+command run
+  {"choices": null, "default": "'==SUPPRESS=='", "dest": "help", "flags": ["-h", "--help"], "hidden": false, "kind": "_HelpAction", "metavar": null, "nargs": 0, "required": false, "type": null}
+  {"choices": null, "default": "None", "dest": "drive", "flags": ["--drive"], "hidden": false, "kind": "_AppendAction", "metavar": "D:", "nargs": null, "required": false, "type": null}
+  {"choices": null, "default": "False", "dest": "keep_trace", "flags": ["--keep-trace"], "hidden": false, "kind": "_StoreTrueAction", "metavar": null, "nargs": 0, "required": false, "type": null}
+  {"choices": null, "default": "None", "dest": "command", "flags": [], "hidden": true, "kind": "_StoreAction", "metavar": null, "nargs": "...", "required": null, "type": null}
+command show
+  {"choices": null, "default": "'==SUPPRESS=='", "dest": "help", "flags": ["-h", "--help"], "hidden": false, "kind": "_HelpAction", "metavar": null, "nargs": 0, "required": false, "type": null}
+  {"choices": null, "default": "None", "dest": "session", "flags": [], "hidden": false, "kind": "_StoreAction", "metavar": "SESSION", "nargs": "?", "required": null, "type": null}
+  {"choices": null, "default": "False", "dest": "all", "flags": ["--all"], "hidden": false, "kind": "_StoreTrueAction", "metavar": null, "nargs": 0, "required": false, "type": null}
+command undo
+  {"choices": null, "default": "'==SUPPRESS=='", "dest": "help", "flags": ["-h", "--help"], "hidden": false, "kind": "_HelpAction", "metavar": null, "nargs": 0, "required": false, "type": null}
+  {"choices": null, "default": "None", "dest": "session", "flags": [], "hidden": false, "kind": "_StoreAction", "metavar": "SESSION", "nargs": "?", "required": null, "type": null}
+  {"choices": null, "default": "False", "dest": "yes", "flags": ["--yes"], "hidden": false, "kind": "_StoreTrueAction", "metavar": null, "nargs": 0, "required": false, "type": null}
+  {"choices": null, "default": "False", "dest": "keep_shadow", "flags": ["--keep-shadow"], "hidden": false, "kind": "_StoreTrueAction", "metavar": null, "nargs": 0, "required": false, "type": null}
+command verify
+  {"choices": null, "default": "'==SUPPRESS=='", "dest": "help", "flags": ["-h", "--help"], "hidden": false, "kind": "_HelpAction", "metavar": null, "nargs": 0, "required": false, "type": null}
+  {"choices": null, "default": "None", "dest": "session", "flags": [], "hidden": false, "kind": "_StoreAction", "metavar": "SESSION", "nargs": "?", "required": null, "type": null}
+  {"choices": null, "default": "False", "dest": "everywhere", "flags": ["--everywhere"], "hidden": false, "kind": "_StoreTrueAction", "metavar": null, "nargs": 0, "required": false, "type": null}

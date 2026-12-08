@@ -8,6 +8,7 @@ key under HKCU\\Software\\sonar-selftest, removed afterwards).
 
 import contextlib
 import io
+import ctypes
 import os
 import shutil
 import struct
@@ -102,6 +103,57 @@ class IndexCase(unittest.TestCase):
 
 
 class ParsingTests(unittest.TestCase):
+    def test_a_drive_that_refuses_the_layout_request_is_read_another_way(self):
+        # C: has answered FSCTL_QUERY_FILE_LAYOUT with error 50 (not supported).
+        # The build then reads the file table with FSCTL_ENUM_USN_DATA: one
+        # name per file, the rest the same.
+        chunks = [usn_buffer([(100, ROOT, 0, D, "Users"), (200, 100, 0, 0, "readme.txt")], next_usn=201),
+                  usn_buffer([(201, 100, 0, 0, "notes.txt")], next_usn=202)]
+        asked = []
+
+        def ioctl(h, code, inbuf, out):
+            asked.append(code)
+            if code == fs.FSCTL_QUERY_FILE_LAYOUT:
+                return 0, 50                      # ERROR_NOT_SUPPORTED
+            if code == fs.FSCTL_ENUM_USN_DATA:
+                if not chunks:
+                    return 0, fs.ERROR_HANDLE_EOF
+                data = chunks.pop(0)
+                ctypes.memmove(out, data, len(data))
+                return len(data), 0
+            raise AssertionError(hex(code))
+
+        with mock.patch.object(fs, "_ioctl", ioctl):
+            files = list(fs.table_files(None, 999))
+        self.assertEqual(files, [(100, D, [(ROOT, "Users", True)]), (200, 0, [(100, "readme.txt", True)]),
+                                 (201, 0, [(100, "notes.txt", True)])])
+        self.assertEqual(asked[0], fs.FSCTL_QUERY_FILE_LAYOUT)
+
+    def test_other_layout_errors_still_stop_the_build(self):
+        with mock.patch.object(fs, "_ioctl", lambda h, code, inbuf, out: (0, 5)):   # access denied
+            with self.assertRaises(OSError):
+                list(fs.table_files(None, 999))
+
+    def test_a_build_reports_its_progress(self):
+        tmp = tempfile.mkdtemp()
+        try:
+            heard = []
+            files = ((1000 + i, 0, [(ROOT, f"f{i}.txt", True)]) for i in range(25000))
+            fs.build_index_file(os.path.join(tmp, "i.db"), "C:", files, 1, 1, ROOT,
+                                lambda step, done: heard.append((step, done)))
+            self.assertEqual(heard, [("reading", 10000), ("reading", 20000), ("indexing", 25000)])
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_the_bar_only_moves_forward(self):
+        fw = __import__("filesearch_window")
+        steps = [("approve", 0, 0, 0), ("reading", 0, 1000, 0), ("reading", 999, 1000, 0),
+                 ("reading", 5000, 1000, 0), ("indexing", 0, 0, 0), ("indexing", 0, 0, 60),
+                 ("catching_up", 0, 0, 0), ("catching_up", 0, 0, 60), ("done", 0, 0, 0)]
+        fracs = [fw.build_fraction(*x) for x in steps]
+        self.assertEqual(fracs, sorted(fracs))
+        self.assertEqual(fracs[-1], 1.0)
+
     def test_usn_records(self):
         buf = usn_buffer([(1, 2, fs.REASON_CREATE, 0, "a.txt"), (3, 4, fs.REASON_DELETE, D, "Ünï dir")], 77)
         recs = list(fs.iter_records(buf))
@@ -558,7 +610,8 @@ class RealDriveTests(unittest.TestCase):
         except OSError as e:
             self.skipTest(f"no change journal: {e}")
         t0 = time.time() - 1
-        d = tempfile.mkdtemp(prefix="fs-selftest-")
+        # The journal gives full names, and TEMP can be a short 8.3 one (C:\Users\RUNNER~1).
+        d = os.path.realpath(tempfile.mkdtemp(prefix="fs-selftest-"))
         p = os.path.join(d, "born-in-window.txt")
         with open(p, "w") as f:
             f.write("x")
@@ -586,6 +639,36 @@ class RealDriveTests(unittest.TestCase):
         self.assertEqual(how, "journal")
         self.assertEqual([p for p, _ in near], [temp + r"\stray.txt"])
         self.assertEqual(sorted(p for p, _ in far), sorted([temp + r"\stray.txt", r"C:\Windows\elsewhere.log"]))
+
+    def test_the_system_drive_comes_from_windows(self):
+        with mock.patch.dict(os.environ, {"SystemDrive": "e:"}):
+            self.assertEqual(fs.system_drive(), "E:")
+        windir = os.path.realpath(os.environ.get("windir") or os.environ["SystemRoot"])
+        with mock.patch.dict(os.environ, {"SystemDrive": ""}):
+            self.assertEqual(fs.system_drive(), windir[:2].upper())
+
+    def test_local_drives_are_listed_with_their_file_system(self):
+        drives = fs.local_drives()
+        mine = [d for d in drives if d["drive"] == fs.system_drive()]
+        self.assertEqual(len(mine), 1, drives)
+        self.assertEqual(mine[0]["fs"], "NTFS")
+        self.assertIn("label", mine[0])
+        self.assertEqual([d["drive"] for d in drives], sorted(d["drive"] for d in drives))
+        for d in drives:
+            self.assertRegex(d["drive"], r"^[A-Z]:$")
+            if d["fs"] == "NTFS":
+                self.assertIsNone(d["problem"])
+            elif d["fs"]:
+                self.assertEqual(d["problem"], f"{d['drive']} uses {d['fs']}, and filesearch needs NTFS")
+            else:  # locked with BitLocker, or no file system Windows can read
+                self.assertTrue(d["problem"].startswith(d["drive"] + " "), d)
+            self.assertEqual(d["indexed"], os.path.exists(fs.db_path(d["drive"])))
+
+    def test_a_drive_that_cannot_be_read_says_why(self):
+        self.assertEqual(fs.volume_problem("D:", "", 0x80310000), "D: is locked with BitLocker. Unlock it to search it.")
+        self.assertEqual(fs.volume_problem("E:", "", 21), "E: can't be read right now.")
+        self.assertEqual(fs.volume_problem("G:", "FAT32", 0), "G: uses FAT32, and filesearch needs NTFS")
+        self.assertIsNone(fs.volume_problem("C:", "NTFS", 0))
 
 
 TEST_BASE = r"Software\sonar-selftest"
@@ -661,11 +744,21 @@ class ShellVerbTests(unittest.TestCase):
                              env=dict(os.environ, LNK=lnk), capture_output=True, text=True).stdout.splitlines()
         target, args, hotkey, icon = out[:4]
         self.assertEqual(os.path.basename(target).lower(), "pythonw.exe")
-        self.assertTrue(args.endswith('filesearch.py" here C:\\'), args)
+        self.assertRegex(args, r'filesearch\.py"? here C:\\$')   # quoted only when the path has spaces
         self.assertEqual(sorted(hotkey.upper().split("+")), ["ALT", "CTRL", "F"])
         self.assertTrue(icon.lower().startswith(fs.ICON.lower()), icon)
         self.assertEqual(fs.shortcut_uninstall(lnk), lnk)
         self.assertFalse(os.path.exists(lnk))
+
+    def test_shortcut_opens_the_system_drive(self):
+        lnk = os.path.join(os.path.dirname(self.state), "Programs", "Sonar.lnk")
+        with mock.patch.object(fs, "system_drive", return_value="D:"):
+            fs.shortcut_install(lnk)
+        out = subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
+                              "(New-Object -ComObject WScript.Shell).CreateShortcut($env:LNK).Arguments"],
+                             env=dict(os.environ, LNK=lnk), capture_output=True, text=True).stdout.strip()
+        fs.shortcut_uninstall(lnk)
+        self.assertRegex(out, r'filesearch\.py"? here D:\\$')
 
     def test_shortcut_leaves_someone_elses_alone(self):
         lnk = os.path.join(os.path.dirname(self.state), "Sonar.lnk")
@@ -680,7 +773,7 @@ class ShellVerbTests(unittest.TestCase):
     def test_right_click_opens_the_window_without_a_console(self):
         cmd = fs.verb_command()
         self.assertIn("pythonw.exe", cmd.lower())
-        self.assertTrue(cmd.endswith('filesearch.py" here "%V"'), cmd)
+        self.assertRegex(cmd, r'filesearch\.py"? here "%V"$')   # quoted only when the path has spaces
 
 
 class HighlightTests(unittest.TestCase):
@@ -808,12 +901,148 @@ class WindowTests(IndexCase):
             with mock.patch.object(self.fw, "_build_then_start") as build:
                 app.banner.action()
             build.assert_called_once()
-            self.assertFalse(app.banner.shown)
             self.assertIsNone(app.searcher)   # its connection is closed, so the new index can replace the file
             app.close()
         except Exception:
             root.destroy()
             raise
+
+    def test_a_real_click_on_rebuild_starts_it(self):
+        # Pressing redraws the button, which deletes the shape under the mouse.
+        # The release must still reach it, or the click does nothing.
+        import tkinter as tk
+        root = tk.Tk()
+        root.geometry("900x500+0+0")
+        app = self.fw.App(root, "C:\\", "C:")
+        try:
+            calls = []
+            app.rebuild = lambda: calls.append("rebuild")
+            app.banner.show("BLIND SPOT", "Changes may be missing.", "A rebuild fills the gap.", "Rebuild index")
+            for _ in range(5):
+                root.update()
+            x1, y1, x2, y2 = app.banner.bbox("button")
+            x, y = (x1 + x2) // 2, (y1 + y2) // 2
+            app.banner.event_generate("<Motion>", x=x, y=y)
+            self.assertTrue(app.banner.hover)
+            app.banner.event_generate("<ButtonPress-1>", x=x, y=y)
+            self.assertTrue(app.banner.pressed)
+            root.update()
+            app.banner.event_generate("<ButtonRelease-1>", x=x, y=y)
+            self.assertEqual(calls, ["rebuild"])
+            app.banner.show("BLIND SPOT", "Changes may be missing.", "A rebuild fills the gap.", "Rebuild index")
+            root.update()
+            app.banner.event_generate("<ButtonPress-1>", x=x, y=y)
+            app.banner.event_generate("<ButtonRelease-1>", x=5, y=5)   # let go outside the button: no rebuild
+            self.assertEqual(calls, ["rebuild"])
+            self.assertFalse(app.banner.pressed)
+        finally:
+            app.close()
+
+    def run_rebuild(self, code, why=None):
+        """Press Rebuild index with a fake build that reports every step, then
+        wait until the window has heard all of it."""
+        import tkinter as tk
+
+        def fake_build(drive, progress=None):
+            for step in (("approve",), ("reading", 0, 1000), ("reading", 500, 1000),
+                         ("indexing", 1000, 1000), ("catching_up", 1000), ("done", 1000))[:6 if code == 0 else 1]:
+                progress(*step)
+            if why:
+                progress("failed", why=why)
+            return code
+
+        root = tk.Tk()
+        root.withdraw()
+        app = self.fw.App(root, "C:\\", "C:")
+        app.start()
+        deadline = time.time() + 10
+        while not app.ready and time.time() < deadline:
+            root.update()
+            time.sleep(0.01)
+        app.banner.show("BLIND SPOT", "Changes may be missing.", "A rebuild fills the gap.", "Rebuild index")
+        with mock.patch.object(fs, "cmd_build", side_effect=fake_build):
+            app.banner.action()
+            self.assertTrue(app.banner.shown)      # the button turned into the bar at once
+            self.assertEqual(app.banner.mode, "busy")
+            while time.time() < deadline and not (app.ready if code == 0 else app.list.state == "error"):
+                root.update()
+                time.sleep(0.01)
+        return root, app
+
+    def test_a_rebuild_fills_the_bar_then_says_done(self):
+        root, app = self.run_rebuild(0)
+        try:
+            self.assertTrue(app.ready)
+            self.assertEqual(app.banner.mode, "done")
+            self.assertTrue(app.banner.shown)          # held a moment so the full bar is seen...
+            self.assertIsNotNone(app.banner.hide_id)   # ...then it goes
+            self.assertEqual(app.banner.kicker, "REBUILT")
+            self.assertEqual(app.banner.bar_label(), "Done")
+            self.assertIn("1,000 files and folders", app.banner.sub)
+            app.banner.paint(680)
+            self.assertFalse(app.banner.find_withtag("button"))   # nothing to press while it shows progress
+        finally:
+            app.close()
+
+    def test_a_declined_prompt_takes_the_bar_away(self):
+        root, app = self.run_rebuild(1)
+        try:
+            self.assertEqual(app.list.title, "The index wasn't rebuilt.")
+            self.assertFalse(app.banner.shown)
+            self.assertEqual(app.banner.mode, "note")
+        finally:
+            app.close()
+
+    def test_a_failed_build_says_why(self):
+        # The window used to say "declined, or the build stopped" whatever went
+        # wrong, which hid a real error 50 from the file table.
+        why = "Windows couldn't read the file table of C: (The request is not supported)."
+        root, app = self.run_rebuild(1, why=why)
+        try:
+            self.assertEqual(app.list.title, "The index wasn't rebuilt.")
+            self.assertEqual(app.list.body, why)
+        finally:
+            app.close()
+
+    def test_the_build_explains_each_way_it_can_fail(self):
+        heard = []
+        report = lambda step, *a, **k: heard.append((step, k.get("why")))   # noqa: E731
+        with mock.patch.object(fs, "drive_problem", return_value="there is no drive Q:"):
+            self.assertEqual(fs.cmd_build("Q:", report), 2)
+        self.assertEqual(heard[-1], ("failed", "There is no drive Q:."))
+        error_50 = "Traceback (most recent call last):\n  ...\nOSError: [WinError 50] The request is not supported.\n"
+        self.assertEqual(fs.failure_text(error_50, "C:"),
+                         "Windows couldn't read the file table of C: (The request is not supported).")
+        self.assertEqual(fs.failure_text("Traceback...\nValueError: bad\n", "C:"),
+                         "The build stopped: ValueError: bad")
+
+    def test_the_bar_counts_what_has_been_read(self):
+        import tkinter as tk
+        root = tk.Tk()
+        root.withdraw()
+        app = self.fw.App(root, "C:\\", "C:")
+        try:
+            app.list.motion = False   # no easing: the bar is where the build is
+            app.banner.start_build()
+            self.assertEqual(app.banner.bar_label(), "Waiting")
+            self.assertIn("Windows prompt", app.banner.text)
+            app.banner.set_step("reading", 500, 1000)
+            self.assertIn("500 of about 1,000", app.banner.sub)
+            self.assertEqual(app.banner.bar_label(), "36%")
+            app.banner.set_step("reading", 2000, 1000)   # more than the last index had: no "of about"
+            self.assertEqual(app.banner.sub, "2,000 files and folders so far")
+            self.assertEqual(app.banner.bar_label(), "70%")
+            app.banner.set_step("reading", 500, 4000, rough=True)  # a first build only knows a ceiling
+            self.assertEqual(app.banner.sub, "500 files and folders so far")
+            app.banner.set_step("indexing", 4000)
+            self.assertEqual(app.banner.bar_label(), "70%")
+        finally:
+            app.close()
+
+    def test_the_build_counts_the_current_index(self):
+        self.assertEqual(fs.index_count("C:"), self.count)
+        fs.db_path = lambda drive: os.path.join(self.tmp, "none.db")
+        self.assertEqual(fs.index_count("C:"), 0)
 
     def test_the_theme_follows_windows_light_or_dark(self):
         import tkinter as tk
@@ -869,6 +1098,17 @@ class WindowTests(IndexCase):
                                     "A rebuild fills the gap in about 30 s.", "Rebuild index")
                     app.banner.paint(680)
                     self.assertTrue(app.banner.find_withtag("button"))
+                    app.banner.hover = True
+                    app.banner.paint(680)
+                    app.banner.start_build()   # the sweep while the prompt is up, then a part-filled bar
+                    app.banner.paint(680)
+                    app.banner.set_step("reading", 300, 1000)
+                    app.banner.frac = 0.3
+                    app.banner.paint(680)
+                    self.assertFalse(app.banner.find_withtag("button"))
+                    app.banner.set_step("done", 1000)
+                    app.banner.frac = 1.0
+                    app.banner.paint(680)
                     for state, title, body, label in states:
                         app.list.show_state(state, title, body, label, (lambda: None) if label else None)
                         app.list.paint(680, 420)

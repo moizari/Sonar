@@ -595,5 +595,153 @@ class CommandLineTests(unittest.TestCase):
         self.assertIn("exit code 0", whole)
 
 
+TRACE = {"events": 10, "events_in_tree": 4, "processes": [[1, 0, "C:\\x.exe"]], "seconds_read": 0.1,
+         "seconds_compare": 0.1, "lost": 0, "unresolved_names": 0}
+
+
+class Events:
+    """Collects what record() reports, as the window does."""
+
+    def __init__(self):
+        self.seen = []
+
+    def __getattr__(self, name):
+        return lambda *a: self.seen.append((name,) + a)
+
+
+class WindowApiTests(unittest.TestCase):
+    """The pieces the Sonar window calls: the same work as the commands, told
+    as data rather than printed."""
+
+    setUp, tearDown, add_session = CommandLineTests.setUp, CommandLineTests.tearDown, CommandLineTests.add_session
+
+    def sample(self):
+        if os.path.isdir(os.path.join(cr.SESSIONS, "20261201-100000-x")):
+            return cr.read_json(os.path.join(cr.SESSIONS, "20261201-100000-x", "session.json"))
+        return self.add_session(
+            "20261201-100000-x",
+            files=[{"path": "C:\\p\\new", "change": "created", "dir": True},
+                   {"path": "C:\\p\\new\\a.py", "change": "created", "dir": False},
+                   {"path": "C:\\p\\old.txt", "change": "deleted", "dir": False},
+                   {"path": "C:\\p\\c.json", "change": "modified", "dir": False}],
+            registry=[{"key": "HKCU\\Software\\X", "value": None, "change": "key created"},
+                      {"key": "HKCU\\Software\\X", "value": "V", "change": "value added"}])
+
+    def test_change_rows_are_what_show_prints(self):
+        s = self.sample()
+        summary, rows = cr.change_rows(s)
+        self.assertEqual(summary, "Files: 2 created, 1 changed, 1 deleted.   Registry: 1 key created, "
+                                  "1 value added.")
+        self.assertEqual(rows, [("~", "C:\\p\\c.json", ""), ("+", "C:\\p\\new", "   (+1 inside)"),
+                                ("-", "C:\\p\\old.txt", ""), ("+ KEY ", "HKCU\\Software\\X", ""),
+                                ("+ VALUE", "HKCU\\Software\\X", '  ->  "V"')])
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            cr.print_changes(s)
+        self.assertEqual(out.getvalue().splitlines()[1:], [f"  {a} {b}{c}" for a, b, c in rows])
+
+    def test_step_parts_are_what_undo_prints(self):
+        step = {"op": "restore_value", "key": "HKCU\\E", "value": "Path", "changed_since": True, "note": "n"}
+        self.assertEqual(cr.step_parts(step), ("restore value", 'HKCU\\E  ->  "Path"', True, "n"))
+        self.assertEqual(cr.step_parts({"op": "remove_dir", "path": "C:\\d"}), ("remove folder", "C:\\d", False, None))
+
+    def fake_windows(self, sd, result=None, cancelled=False):
+        recorded = self.sample()
+        def new_dir(cmd):
+            os.makedirs(sd, exist_ok=True)
+            return sd
+
+        def helper(mode, session_dir, script="cleanroom.py"):
+            if cancelled:
+                raise cr.Cancelled("You said no to the administrator prompt, so nothing was done.")
+
+        def wait(path, h, what, timeout=600):
+            if path.endswith("result.json"):
+                cr.write_json(path, result or {"ok": True})
+                cr.write_json(os.path.join(sd, "session.json"), dict(recorded, trace=TRACE))
+
+        import filesearch as fs
+        return [mock.patch.object(cr, "new_session_dir", new_dir), mock.patch.object(cr, "launch_helper", helper),
+                mock.patch.object(cr, "wait_for_file", wait), mock.patch.object(cr, "kernel32", mock.MagicMock()),
+                mock.patch.object(cr, "ntdll", mock.MagicMock()), mock.patch.object(cr, "is_admin", return_value=False),
+                mock.patch.object(fs, "journal_position", return_value=(1, 2))]
+
+    def test_record_tells_each_step_and_returns_the_session(self):
+        sd = os.path.join(cr.SESSIONS, "20261207-101500-x")
+        proc = mock.Mock(pid=4321, _handle=7)
+        proc.poll.return_value = 0
+        ev = Events()
+        with contextlib.ExitStack() as stack:
+            for p in self.fake_windows(sd):
+                stack.enter_context(p)
+            stack.enter_context(mock.patch.object(cr, "job_active", return_value=(0, 1)))
+            rc, got = cr.record(["x", "y"], None, False, "C:\\work", ev, start=lambda cmd, d: proc,
+                                stop=lambda: False)
+        self.assertEqual((rc, got), (0, sd))
+        names = [e[0] for e in ev.seen]
+        self.assertEqual(names, ["session", "asking", "starting", "recording", "ended", "recorded"])
+        self.assertEqual(ev.seen[3][1:], (["x", "y"],))
+        self.assertEqual(ev.seen[4][1:3], ("finished", 0))
+        self.assertEqual(ev.seen[-1][1]["id"], "20261201-100000-x")
+        self.assertEqual(cr.read_json(os.path.join(sd, "config.json"))["cwd"], "C:\\work")
+
+    def test_record_can_be_stopped_from_the_window(self):
+        sd = os.path.join(cr.SESSIONS, "20261207-101500-x")
+        proc = mock.Mock(pid=4321, _handle=7)
+        proc.poll.return_value = None   # still running until the job is ended
+        ev = Events()
+        with contextlib.ExitStack() as stack:
+            for p in self.fake_windows(sd):
+                stack.enter_context(p)
+            stack.enter_context(mock.patch.object(cr, "job_active", return_value=(0, 1)))
+            rc, _ = cr.record(["x"], None, False, "C:\\", ev, start=lambda cmd, d: proc, stop=lambda: True)
+            cr.kernel32.TerminateJobObject.assert_called_once()
+        self.assertEqual(rc, 0)
+        self.assertIn(("ended", "stopped", None), [e[:3] for e in ev.seen])
+
+    def test_record_declined_or_failed(self):
+        sd = os.path.join(cr.SESSIONS, "20261207-101500-x")
+        ev = Events()
+        with contextlib.ExitStack() as stack:
+            for p in self.fake_windows(sd, cancelled=True):
+                stack.enter_context(p)
+            rc, got = cr.record(["x"], None, False, "C:\\", ev, start=lambda cmd, d: None, stop=lambda: False)
+        self.assertEqual((rc, got), (1, None))
+        self.assertEqual(ev.seen[-1][0], "cancelled")
+        self.assertFalse(os.path.exists(sd))
+        ev = Events()
+        proc = mock.Mock(pid=1, _handle=7)
+        proc.poll.return_value = 0
+        with contextlib.ExitStack() as stack:
+            for p in self.fake_windows(sd, result={"ok": False, "error": "OSError: no trace"}):
+                stack.enter_context(p)
+            stack.enter_context(mock.patch.object(cr, "job_active", return_value=(0, 1)))
+            rc, _ = cr.record(["x"], None, False, "C:\\", ev, start=lambda cmd, d: proc, stop=lambda: False)
+        self.assertEqual(rc, 1)
+        self.assertEqual(ev.seen[-1][:2], ("failed", "OSError: no trace"))
+
+    def test_undo_accept_and_verify_return_their_results(self):
+        s = self.sample()
+        sd = os.path.join(cr.SESSIONS, s["id"])
+        plan = {"steps": [{"op": "remove_dir", "path": "C:\\p\\new"}]}
+
+        def helper(mode, session_dir, script="cleanroom.py"):
+            name = {"_undo": "undo-result.json", "_accept": "accept-result.json"}[mode]
+            cr.write_json(os.path.join(session_dir, name), {"results": [{"what": "x", "ok": True}]}
+                          if mode == "_undo" else {"ok": True})
+
+        with mock.patch.object(cr, "launch_helper", helper), mock.patch.object(cr, "wait_for_file"):
+            res = cr.run_undo(sd, plan, keep_shadow=True)
+            self.assertEqual(res, {"results": [{"what": "x", "ok": True}]})
+            self.assertTrue(cr.read_json(os.path.join(sd, "undo-plan.json"))["keep_shadow"])
+            self.assertEqual(cr.run_accept(sd), {"ok": True})
+        with mock.patch.object(cr, "verify", return_value=(["still there"], 3, None)), \
+                mock.patch.object(cr, "find_leftovers", return_value=([("C:\\t", 0)], "journal")) as look:
+            v = cr.verify_session(s, everywhere=True)
+        look.assert_called_once_with(s, everywhere=True)
+        self.assertEqual((v["problems"], v["checked"], v["leftovers"], v["how"]),
+                         (["still there"], 3, [("C:\\t", 0)], "journal"))
+
+
 if __name__ == "__main__":
     unittest.main()
