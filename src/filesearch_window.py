@@ -28,7 +28,6 @@ import ctypes
 import math
 import os
 import queue
-import re
 import sqlite3
 import struct
 import subprocess
@@ -44,8 +43,17 @@ from tkinter import messagebox
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import filesearch as fs  # noqa: E402
 import shellicon  # noqa: E402
+import words as wd  # noqa: E402
 
-SHOW_MAX = 500          # results drawn in the list (the count above it is exact)
+PAGE = 200              # results fetched at a time: the next ones as the list is scrolled
+LOOK_AGAIN = 5.0        # seconds after which coming back to the window searches again
+CHOICES = {             # the three options over the list, the first of each the usual one
+    "how": [("phrase", "As one phrase"), ("all", "Every word"), ("any", "Any word")],
+    "kind": [(None, "Everything"), ("folders", "Folders"), ("programs", "Programs"), ("documents", "Documents"),
+             ("pictures", "Pictures"), ("video", "Video"), ("audio", "Audio")],
+    "sort": [("best", "Best match first"), ("name", "By name"), ("path", "By folder"), ("date", "Newest first"),
+             ("size", "Largest first")],
+}
 WAIT_MS = 60            # pause after a key before searching
 UPDATE_EVERY = 2.0      # seconds between change-journal catch-ups while typing
 FRAME_MS = 33           # one frame of the moving states, about 30 a second
@@ -294,30 +302,37 @@ def fit(text, font, width, keep_end=True):
     return cut(lo)
 
 
-def match_spans(name, terms):
-    """Where the search words match in name, as (start, end) pairs in order,
-    touching ones joined, so the window can mark them. A plain word marks
-    every place it occurs, in any case. A word with * or ? matches the whole
-    name, as it does in the search, and marks the letters it spells out."""
-    spans = []
-    for term in terms:
-        if "*" in term or "?" in term:
-            if term.count("*") > 2:  # too many ways to match to try them all for a highlight
-                continue
-            parts = [p for p in re.split(r"([*?])", term) if p]
-            pattern = "".join(".*" if p == "*" else "." if p == "?" else f"({re.escape(p)})" for p in parts)
-            m = re.fullmatch(pattern, name, re.IGNORECASE | re.DOTALL)
-            if m:
-                spans += [m.span(g) for g in range(1, m.re.groups + 1)]
-        else:
-            spans += [m.span() for m in re.finditer(re.escape(term), name, re.IGNORECASE)]
-    joined = []
-    for a, b in sorted(spans):
-        if joined and a <= joined[-1][1]:
-            joined[-1] = (joined[-1][0], max(b, joined[-1][1]))
-        elif b > a:
-            joined.append((a, b))
-    return joined
+match_spans = wd.match_spans
+
+
+def fit_match(text, font, width, spans):
+    """Shorten text to fit, keeping the first match in sight: the end is cut,
+    or both ends when the match would be cut with it. Returns the text to
+    draw and the spans as they are in it."""
+    shown = fit(text, font, width, keep_end=False)
+    cut = len(shown) - 1 if shown != text else len(text)
+    if spans and spans[0][1] > cut:
+        a, b = spans[0]
+        start = a
+        while start > 0 and font.measure("…" + text[start - 1:b] + "…") <= width * 0.7:
+            start -= 1
+        shown = "…" + fit(text[start:], font, max(1, width - font.measure("…")), keep_end=False)
+        spans = [(x - start + 1, y - start + 1) for x, y in spans if x >= start]
+        cut = len(shown) - 1 if shown[1:] != text[start:] else len(shown)
+    return shown, [(x, min(y, cut)) for x, y in spans if x < cut]
+
+
+def day_text(t):
+    """When a file last changed: '14:05' today, '3 Dec' this year, else '3 Dec 2024'."""
+    if t is None:
+        return ""
+    try:
+        then, now = time.localtime(t), time.localtime()
+    except (OSError, OverflowError, ValueError):   # a date Windows can't have meant
+        return ""
+    if then[:3] == now[:3]:
+        return time.strftime("%H:%M", then)
+    return f"{then.tm_mday} {time.strftime('%b' if then.tm_year == now.tm_year else '%b %Y', then)}"
 
 
 def key_width(font, text, s):
@@ -369,6 +384,26 @@ def draw_segments(c, x, cy, items, th, s, fonts, h=28, tags=()):
         c.create_text(bx + bw / 2, cy, text=text, font=on_font if on else off_font,
                       fill=th["text"] if on else th["sub"], tags=t)
         bx += bw + 2 * s
+    return end
+
+
+def chip_width(text, th, s, font, icon=None):
+    return 12 * s + (22 * s if icon else 0) + font.measure(text) + 26 * s
+
+
+def draw_chip(c, x, cy, text, th, s, font, on=False, icon=None, tags=()):
+    """A choice that opens a menu: its words, then an arrow. on: something
+    other than the usual is chosen. Returns where it ends."""
+    h, end = th["toggle_h"] * s, x + chip_width(text, th, s, font, icon)
+    ink = th["text"] if on else th["sub"]
+    rounded(c, x, cy - h / 2, end, cy + h / 2, 10 * s, fill=th["pill"] if on else th["toggle_bg"],
+            outline=th["toggle_line"], tags=tags)
+    if icon:
+        draw_tab_icon(c, icon, x + 11 * s, cy - 7 * s, 0.9 * s, th["sub"], tags)
+    c.create_text(x + 12 * s + (22 * s if icon else 0), cy, anchor="w", text=text, font=font, fill=ink, tags=tags)
+    ax = end - 21 * s
+    c.create_line(ax + 2 * s, cy - 1.5 * s, ax + 5 * s, cy + 1.5 * s, ax + 8 * s, cy - 1.5 * s, fill=ink,
+                  width=max(1, 1.5 * s), capstyle="round", joinstyle="round", tags=tags)
     return end
 
 
@@ -523,13 +558,15 @@ def draw_waves(c, cx, top, t, th, s, moving):
 class Searcher(threading.Thread):
     """Owns its own connection to the index. submit() replaces whatever is
     waiting and stops a search still running; results go to on_done on the
-    window's thread. on_status hears how getting ready goes: "setup" (adding
+    window's thread. more() fetches the next page of the last search, for
+    on_more. on_status hears how getting ready goes: "setup" (adding
     the name index, once), "catching_up" with when the index last caught up,
     "ready" with the note from the catch-up, and "error" with what went wrong."""
 
-    def __init__(self, drive, post, on_status, on_done):
+    def __init__(self, drive, post, on_status, on_done, on_more=None):
         super().__init__(daemon=True)
         self.drive, self.post, self.on_status, self.on_done = drive, post, on_status, on_done
+        self.on_more, self.last = on_more, None   # last: (seq, what search returned), its rest still to be shown
         self.jobs = queue.Queue()
         self.latest = 0
         self.con = None
@@ -537,16 +574,37 @@ class Searcher(threading.Thread):
         self.last_update = 0.0
         self.update_note = None   # after each catch-up: {"gap": ..., "error": ..., "at": when it caught up}
 
-    def submit(self, seq, terms, folder, all_terms):
+    def submit(self, seq, q, folder=None, kind=None, sort="best"):
+        """Search for q, a words.Query."""
         self.latest = seq
-        self.jobs.put((seq, terms, folder, all_terms))
+        self.jobs.put((seq, q, folder, kind, sort))
         if self.searching and self.con is not None:
             self.con.interrupt()
 
+    def more(self, seq):
+        self.jobs.put(seq)
+
     def stop(self):
+        self.latest = None
         self.jobs.put(None)
         if self.searching and self.con is not None:
             self.con.interrupt()
+
+    def _next_job(self):
+        """The newest search waiting, else a page asked for, else (None) the end."""
+        jobs = [self.jobs.get()]
+        while not self.jobs.empty():
+            jobs.append(self.jobs.get_nowait())
+        if None in jobs:
+            return None
+        return ([j for j in jobs if isinstance(j, tuple)] or jobs)[-1]
+
+    def _more(self, seq):
+        if not self.last or self.last[0] != seq:
+            return
+        r = self.last[1]
+        rows = fs.take_page(r, PAGE, True)
+        self.post(lambda total=r["total"], left=bool(r["rest"]): self.on_more(seq, rows, total, left))
 
     def _catch_up(self):
         try:
@@ -572,12 +630,13 @@ class Searcher(threading.Thread):
             note = self.update_note
             self.post(lambda: self.on_status("ready", note))
             while True:
-                job = self.jobs.get()
-                while not self.jobs.empty():   # only the newest search matters
-                    job = self.jobs.get_nowait()
+                job = self._next_job()
                 if job is None:
                     break
-                seq, terms, folder, all_terms = job
+                if not isinstance(job, tuple):
+                    self._more(job)
+                    continue
+                seq, q, folder, kind, sort = job
                 if seq != self.latest:
                     continue
                 if time.time() - self.last_update > UPDATE_EVERY:
@@ -586,7 +645,10 @@ class Searcher(threading.Thread):
                     self.searching = True
                     if seq != self.latest:
                         continue
-                    r = fs.search(self.con, self.drive, terms, folder, all_terms, limit=SHOW_MAX)
+                    r = fs.find(self.con, self.drive, q, guess=folder is None, in_folder=folder, kind=kind, sort=sort,
+                                limit=PAGE, check=True, cancel=lambda seq=seq: seq != self.latest)
+                except fs.Cancelled:
+                    continue
                 except sqlite3.OperationalError as e:
                     if "interrupt" in str(e).lower():
                         continue
@@ -597,8 +659,9 @@ class Searcher(threading.Thread):
                     continue
                 finally:
                     self.searching = False
-                r["note"] = self.update_note
-                self.post(lambda seq=seq, r=r: self.on_done(seq, r))
+                self.last = seq, r
+                shown = dict(r, results=list(r["results"]), rest=None, more=bool(r["rest"]), note=self.update_note)
+                self.post(lambda seq=seq, r=shown: self.on_done(seq, r))
         except Exception:
             err = traceback.format_exc()
             self.post(lambda: self.on_status("error", err.strip().splitlines()[-1]))
@@ -676,6 +739,7 @@ class ResultList(tk.Canvas):
         super().__init__(master, bg=th["list_bg"], highlightthickness=0, bd=0, takefocus=0)
         self.app, self.th, self.fonts, self.s, self.icons = app, th, app.fonts, s, icons
         self.items, self.terms, self.sel, self.hover, self.top = [], [], -1, -1, 0
+        self.info, self.mouse_y, self.on_end = {}, 0, None   # on_end: called as the last rows come near
         self.row_h = int(th["row_h"] * s)
         self.state, self.title, self.body, self.action_label, self.action = "start", "", "", None, None
         self.motion, self.anim_id, self.t0, self.drag = True, None, time.monotonic(), None
@@ -693,11 +757,20 @@ class ResultList(tk.Canvas):
         self.tag_bind("action", "<Leave>", lambda e: self.configure(cursor=""))
 
     # what is shown
-    def set_items(self, items, terms=()):
-        self.items, self.terms = items, list(terms)
+    def set_items(self, items, terms=(), info=None, keep=False):
+        """info: {path: (size, time changed)} for the rows that have it. keep:
+        the same search again, so stay on the chosen row and where the list was."""
+        chosen, top = self.selected(), self.top
+        self.items, self.terms, self.info = items, list(terms), info or {}
         self.state, self.title, self.body, self.action_label, self.action = "results", "", "", None, None
         self.sel, self.hover, self.top = (0 if items else -1), -1, 0
+        if keep and chosen in items:
+            self.sel, self.top = items.index(chosen), min(top, self._max_top())
         self._restart()
+
+    def add_items(self, items):
+        self.items = self.items + items
+        self.draw()
 
     def show_state(self, state, title="", body="", action_label=None, action=None):
         """state is loading, start, nothing, error, noindex (a drive with no
@@ -740,7 +813,11 @@ class ResultList(tk.Canvas):
 
     def scroll_to(self, top):
         self.top = int(min(max(0, top), self._max_top()))
+        if self.hover >= 0:   # the mouse is still, the rows are not
+            self.hover = self._index_at(self.mouse_y)
         self.draw()
+        if self.on_end and self.top + 3 * self.winfo_height() >= self._total():
+            self.on_end()
 
     def _wheel(self, e):
         self.scroll_to(self.top - (e.delta / 120) * self.row_h * 2)
@@ -756,6 +833,10 @@ class ResultList(tk.Canvas):
         elif y + self.row_h > self.top + h:
             self.top = y + self.row_h - h
         self.scroll_to(self.top)
+
+    def page(self):
+        """How many rows a Page Down moves: what is on screen, less one to keep the place."""
+        return max(1, self.winfo_height() // self.row_h - 1)
 
     def _index_at(self, y):
         i = int((y + self.top) // self.row_h)
@@ -803,6 +884,7 @@ class ResultList(tk.Canvas):
                 self.app.menu_at(e)
 
     def _motion(self, e):
+        self.mouse_y = e.y
         self._set_hover(-1 if self._on_bar(e.x) else self._index_at(e.y))
 
     def _set_hover(self, i):
@@ -854,11 +936,24 @@ class ResultList(tk.Canvas):
         else:  # until Windows hands over the real icon, or if it has none
             self.create_text(icon_x, cy, text="\ue8b7" if is_dir else "\ue8a5", font=f["glyph"], fill=th["glyph"])
         folder, name = path.rsplit("\\", 1)
-        end = self._hint(right - pad, cy, text_x) if sel else right - pad
+        end = self._facts(path, right - pad, cy, text_x, sel)
+        if sel:
+            end = self._hint(end, cy, text_x)
         room = max(10, end - text_x)
         self._draw_name(text_x, cy - 8.5 * s, name, room, th["text_sel"] if sel else th["text"])
         self.create_text(text_x, cy + 10 * s, anchor="w", text=fit(folder + "\\", f["path"], room),
                          font=f["path"], fill=th["sub_sel"] if sel else th["sub"])
+
+    def _facts(self, path, end, cy, text_x, sel):
+        """The file's size and when it last changed, in two columns at the
+        right when there is room. Returns where the rest of the row must stop."""
+        size, when = self.info.get(path) or (None, None)
+        s, f, ink = self.s, self.fonts["path"], self.th["sub_sel" if sel else "sub"]
+        if not self.info or end - text_x < 440 * s:
+            return end
+        self.create_text(end, cy, anchor="e", text=day_text(when), font=f, fill=ink)
+        self.create_text(end - 96 * s, cy, anchor="e", text="" if size is None else fs.rs._size(size), font=f, fill=ink)
+        return end - 176 * s
 
     def _hint(self, end, cy, text_x, label="Show in folder"):
         """The label and the Enter key at the right of the selected row, when
@@ -871,18 +966,21 @@ class ResultList(tk.Canvas):
         self.create_text(end - kw - 6 * s, cy, anchor="e", text=label, font=f["hint"], fill=th["hint"])
         return end - width - 16 * s
 
-    def _draw_name(self, x, y, name, room, colour):
+    def spans(self, name):
+        return wd.match_spans(name, self.terms)
+
+    def _draw_name(self, x, y, name, room, colour, marked=True, small=False):
         """The name, with the letters the search matched marked: green in the
-        dark theme, bold over a highlighter stroke in the light one."""
+        dark theme, bold over a highlighter stroke in the light one. small:
+        in the size of the other lines. Returns how wide it is."""
         th, plain, bold = self.th, self.fonts["name"], self.fonts["hit"]
-        shown = fit(name, bold, room, keep_end=False)
-        cut = len(shown) - 1 if shown != name else len(shown)
-        pieces, pos = [], 0
-        for a, b in match_spans(name, self.terms):
-            if a >= cut:
-                break
-            pieces += [(shown[pos:a], False), (shown[a:min(b, cut)], True)]
-            pos = min(b, cut)
+        if small:
+            plain, bold = self.fonts["ui"], self.fonts["ui_on"]
+        shown, spans = fit_match(name, bold, room, self.spans(name) if marked else [])
+        pieces, pos, start = [], 0, x
+        for a, b in spans:
+            pieces += [(shown[pos:a], False), (shown[a:b], True)]
+            pos = b
         pieces.append((shown[pos:], False))
         line = bold.metrics("linespace")
         for text, hit in pieces:
@@ -895,6 +993,7 @@ class ResultList(tk.Canvas):
                                       fill=th["hit_mark"], outline="")
             self.create_text(x, y, anchor="w", text=text, font=font, fill=th["hit"] if hit else colour)
             x += width
+        return x - start
 
     def _art(self):
         """(height, draw) for the picture over a state's words, or None."""
@@ -997,11 +1096,16 @@ class Header(tk.Canvas):
         self.count_id = self.create_window(0, 0, window=self.count, anchor="e")
         self.bind("<Configure>", lambda e: self.draw())
         for tag, fn in (("all", app.all_pressed), ("drives", app.open_drives), ("here", lambda: app.set_scope(True)),
-                        ("every", app.toggle_all_words), ("field", self.entry.focus_set)):
+                        ("field", self.entry.focus_set)):
             self.tag_bind(tag, "<Button-1>", lambda e, fn=fn: fn())
             if tag != "field":
                 self.tag_bind(tag, "<Enter>", lambda e: self.configure(cursor="hand2"))
                 self.tag_bind(tag, "<Leave>", lambda e: self.configure(cursor=""))
+
+        for name in CHOICES:
+            self.tag_bind(name, "<Button-1>", lambda e, name=name: app.choice_menu(name))
+            self.tag_bind(name, "<Enter>", lambda e: self.configure(cursor="hand2"))
+            self.tag_bind(name, "<Leave>", lambda e: self.configure(cursor=""))
 
     def set_count(self, full, short=""):
         """The count at the right of the options; short is used when full does not fit."""
@@ -1038,9 +1142,21 @@ class Header(tk.Canvas):
         self.coords(self.entry_id, x1, cy)
         self.itemconfigure(self.entry_id, width=max(20, int(x2 - x1)),
                            height=app.fonts["entry"].metrics("linespace") + int(4 * s))
-        x = self._scope(P, 90 * s) + 8 * s
-        self.options_end = self._every(x, 90 * s)
-        self.coords(self.count_id, w - P, 90 * s)
+        # Where to look, then how: on one line when the count fits there too, else on two.
+        x, oy = self._scope(P, 90 * s) + 8 * s, 90 * s
+        font = app.fonts["ui"]
+        chips = [(name, dict(CHOICES[name])[getattr(app, name)], getattr(app, name) != CHOICES[name][0][0])
+                 for name in CHOICES]
+        need = sum(chip_width(text, th, s, font) + 6 * s for _, text, _ in chips)
+        if x + need + app.fonts["count"].measure("100,000 matches") + 16 * s > w - P:
+            x, oy = P, 130 * s
+        for name, text, on in chips:
+            x = draw_chip(self, x, oy, text, th, s, font, on, tags=("art", name)) + 6 * s
+        self.options_end = x
+        height = int(oy + 30 * s)
+        if int(self.cget("height")) != height:
+            self.configure(height=height)
+        self.coords(self.count_id, w - P, oy)
         self._fit_count()
 
     def _scope(self, x, cy):
@@ -1089,12 +1205,6 @@ class Header(tk.Canvas):
                                  fill=colour, tags=tags)
             bx += bw + 2 * s
         return end
-
-    def _every(self, x, cy):
-        """The "Every word must match" box. Returns where it ends."""
-        app = self.app
-        return draw_check(self, x, cy, "Every word must match", app.all_words.on, app.th, app.s, app.fonts["ui"],
-                          tags=("art", "every"))
 
 
 # Where each step of a build sits on the progress bar. Reading the file table
@@ -1658,7 +1768,10 @@ class App:
         self.logo_small, self.logo_big = logo_image(round(24 * s), root), logo_image(round(48 * s), root)
         whole_disk = len(folder.rstrip("\\")) <= 2
         self.home, self.from_folder = drive, not whole_disk   # the drive the window was opened on
-        self.only_here, self.all_words = Setting(not whole_disk), Setting(False)
+        self.only_here = Setting(not whole_disk)
+        self.how, self.kind, self.sort = (CHOICES[name][0][0] for name in ("how", "kind", "sort"))
+        self.pending, self.asked_at, self.keep_seq = None, 0.0, None   # pending: Enter came before the results did
+        self.more_left = self.more_asked = False
         self.query = tk.StringVar()
         self.seq, self.shown_seq, self.after_id, self.ready, self.gen = 0, 0, None, False, 0
         self.inbox, self.closed, self.note, self.searcher = queue.Queue(), False, None, None
@@ -1680,6 +1793,7 @@ class App:
         self.icons.start()
         self.list = ResultList(self.listwrap, self, self.icons)
         self.list.motion = windows_animations_on()
+        self.list.on_end = self.want_more
         self.listwrap.hold(self.list)
 
         self.menu = tk.Menu(root, tearoff=0)
@@ -1687,7 +1801,10 @@ class App:
         self.menu.add_command(label="Open", accelerator="Ctrl+Enter", command=lambda: self.open_selected(True))
         self.menu.add_command(label="Copy path", accelerator="Ctrl+Shift+C", command=self.copy_path)
 
+        self.choices = tk.Menu(root, tearoff=0)
+
         self.poll_id = root.after(25, self._poll)
+        root.bind("<FocusIn>", lambda e: self.came_back(), add="+")
         self.query.trace_add("write", lambda *a: self.changed())
         for key, name in KEYS:
             root.bind(key, lambda e, name=name: (self.on_key(name, e), "break")[1])
@@ -1732,7 +1849,8 @@ class App:
             self.pages[self.tab].key(name)
             return
         fn = {"down": lambda: self.list.step(1), "up": lambda: self.list.step(-1),
-              "pgdn": lambda: self.list.step(8), "pgup": lambda: self.list.step(-8),
+              "pgdn": lambda: self.list.step(self.list.page()), "pgup": lambda: self.list.step(-self.list.page()),
+              "top": lambda: self.list.step(-len(self.list.items)), "bottom": lambda: self.list.step(len(self.list.items)),
               "open": lambda: self.open_selected(False), "run": lambda: self.open_selected(True),
               "copy": self.copy_path, "escape": lambda: self.escape(e), "drives": self.open_drives}.get(name)
         if fn:
@@ -1830,7 +1948,11 @@ class App:
             if gen == self.gen:
                 self.show(seq, r)
 
-        self.searcher = Searcher(self.drive, self.post, status, done)
+        def more(*a):
+            if gen == self.gen:
+                self.add_more(*a)
+
+        self.searcher = Searcher(self.drive, self.post, status, done, more)
         self.searcher.start()
 
     def stop_searching(self):
@@ -1924,29 +2046,42 @@ class App:
 
     # --- searching ---
     def changed(self):
+        self.pending = None
         if self.after_id:
             self.root.after_cancel(self.after_id)
         self.after_id = self.root.after(WAIT_MS, self.search_now)
 
-    def search_now(self):
+    def asked_for(self):
+        return wd.read_query(self.query.get(), self.how)
+
+    def search_now(self, keep=False):
         self.after_id = None
         if not self.ready:
             return
-        terms = self.query.get().split()
+        q = self.asked_for()
         self.seq += 1
-        if not terms:
-            self.shown_seq = self.seq
-            self.searcher.latest = self.seq
+        self.asked_at, self.keep_seq = time.time(), self.seq if keep else None
+        self.more_left = self.more_asked = False
+        if not q.terms:
+            self.shown_seq = self.searcher.latest = self.seq
             self.header.set_count("")
-            self.list.show_state("start", "Type any part of a name.", "Wildcards work too, like *.mp4 or report?.docx")
+            self.list.show_state("start", "Type any part of a name.",
+                                 "Also: *.mp4, “exact words”, ext:pdf, or -word to leave a word out")
             self.show_index_state()
             return
-        self.searcher.submit(self.seq, terms, self.folder if self.only_here.on else None, self.all_words.on)
+        self.searcher.submit(self.seq, q, self.folder if self.only_here.on else None, self.kind, self.sort)
+
+    def came_back(self):
+        """The window has the keyboard again: files may have changed meanwhile."""
+        if self.ready and self.tab == "files" and self.list.state == "results" and self.after_id is None and \
+                self.shown_seq == self.seq and len(self.list.items) <= PAGE and time.time() - self.asked_at > LOOK_AGAIN:
+            self.search_now(keep=True)
 
     def show(self, seq, r):
         if seq != self.seq:
             return  # an older search finished after a newer one was asked for
         self.shown_seq = seq
+        pending, self.pending = self.pending, None
         if r.get("error"):
             self.header.set_count("")
             self.list.show_state("error", r["error"], "", *self.widen())
@@ -1954,18 +2089,38 @@ class App:
         if r.get("note"):
             self.note = r["note"]
             self.apply_note()
-        terms = self.query.get().split()
+        typed = self.query.get().strip()
+        self.more_left, self.more_asked, self.last = r.get("more", False), False, r
         if r["results"]:
-            self.list.set_items(r["results"], terms)
+            self.list.set_items(r["results"], r.get("closest") or self.asked_for().terms, r.get("info"),
+                                keep=seq == self.keep_seq)
         else:
-            self.list.show_state("nothing", f"No echo for “{' '.join(terms)}”.", *self.nothing_hint())
+            self.list.show_state("nothing", f"No echo for “{typed}”.", *self.nothing_hint())
         self.header.set_count(*self.count_text(r))
-        if r.get("method") == "scan":
+        if r.get("closest"):
+            self.footer.set_status(f"No “{typed}”, only the closest.", "warn")
+        elif r.get("method") == "scan":
             self.footer.set_status("1 or 2 letters read every name. 3 or more is instant.")
         elif r.get("orphans"):
-            self.footer.set_status(f"Skipped {fs.rs.plural(r['orphans'], 'result')} whose folder left the index.")
+            self.footer.set_status(f"Left out {fs.rs.plural(r['orphans'], 'result')} whose folder left the index.")
         else:
             self.show_index_state()
+        if pending is not None and r["results"]:
+            self.open_selected(pending)
+
+    def want_more(self):
+        """The list is near its end: fetch the next page, if there is one."""
+        if self.more_left and not self.more_asked and self.shown_seq == self.seq and self.searcher:
+            self.more_asked = True
+            self.searcher.more(self.seq)
+
+    def add_more(self, seq, rows, total, left):
+        if seq != self.seq:
+            return
+        self.more_left, self.more_asked = left, False
+        self.last["total"] = total
+        self.list.add_items(rows)
+        self.header.set_count(*self.count_text(self.last))
 
     def widen(self):
         """The button that searches the whole drive, when the search is in a folder."""
@@ -1977,21 +2132,24 @@ class App:
         """What to try when nothing matched, and a button that does it."""
         if self.only_here.on:
             return ("Fewer letters, or the whole drive?",) + self.widen()
-        if self.all_words.on and len(self.query.get().split()) > 1:
-            return "Fewer letters, or any one of the words?", "Match any word", self.toggle_all_words
+        if self.kind:
+            return f"You are looking at {dict(CHOICES['kind'])[self.kind].lower()} only.", "Look at everything", \
+                lambda: self.choose("kind", None)
         return "Try fewer letters, or check the spelling.", None, None
 
     def count_text(self, r):
         """'18 matches · 0.01 s' (in the light theme '18 matches in 0.01 s'), and
         just '18 matches' for when the window is too narrow for that."""
-        n, shown = r["total"], len(r["results"])
+        n = r["total"]
         short = fs.rs.plural(n, "match", "matches")
         if self.th["dark"]:
             full, sep = f"{short} · {r['seconds']:.2f} s", " · "
         else:
             full, sep = f"{short} in {r['seconds']:.2f} s", ", "
-        if n > shown:
-            full += f"{sep}first {shown:,} shown" + ("" if r.get("sorted", True) else ", unsorted")
+        if not r.get("sorted", True):
+            full += f"{sep}best {fs.STAT_CAP:,} in order"
+        elif n > fs.RANK_CAP:
+            full += f"{sep}best {fs.RANK_CAP:,} listed"
         return full, short
 
     def set_scope(self, here):
@@ -2000,17 +2158,38 @@ class App:
             self.header.draw()
             self.changed()
 
-    def toggle_all_words(self):
-        self.all_words.on = not self.all_words.on
-        self.header.draw()
-        self.changed()
+    def choose(self, name, value):
+        """Set one of CHOICES: how words are read, what kind of thing, in what order."""
+        if getattr(self, name) != value:
+            setattr(self, name, value)
+            self.header.draw()
+            self.changed()
+
+    def choice_menu(self, name):
+        """The menu under one of the options."""
+        self.choices.delete(0, "end")
+        for value, label in CHOICES[name]:
+            tick = "✓  " if value == getattr(self, name) else "     "
+            self.choices.add_command(label=tick + label, command=lambda v=value: self.choose(name, v))
+        h = self.header
+        x1, _, _, y2 = h.bbox(name)
+        try:
+            self.choices.tk_popup(h.winfo_rootx() + int(x1), h.winfo_rooty() + int(y2 + 4 * self.s))
+        finally:
+            self.choices.grab_release()
 
     # --- actions ---
     def open_selected(self, open_it):
+        if self.ready and self.query.get().strip() and (self.after_id is not None or self.shown_seq != self.seq):
+            self.pending = open_it   # what is listed is not what was typed: wait for that
+            return
         item = self.list.selected()
         if not item:
             return
         path = item[0]
+        if fs.look([path])[0] is None:
+            self.footer.set_status(f"{os.path.basename(path)} is no longer there.", "warn")
+            return
         try:
             if open_it:
                 os.startfile(path)
@@ -2073,6 +2252,7 @@ def _log_error(text):
 
 KEYS = [("<Down>", "down"), ("<Up>", "up"), ("<Next>", "pgdn"), ("<Prior>", "pgup"), ("<Return>", "open"),
         ("<Control-Return>", "run"), ("<Control-Shift-C>", "copy"), ("<Control-Shift-c>", "copy"),
+        ("<Control-Home>", "top"), ("<Control-End>", "bottom"),
         ("<Escape>", "escape"), ("<Alt-Down>", "drives"), ("<Control-Key-1>", "tab1"), ("<Control-Key-2>", "tab2"),
         ("<Control-Key-3>", "tab3"), ("<Control-Tab>", "next_tab"), ("<Control-Shift-Tab>", "prev_tab")]
 

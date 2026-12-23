@@ -8,8 +8,13 @@ Finds any file or folder on a drive by name, in about 0.01 s, without walking th
 |---|---|
 | Index C: (once; asks for administrator rights) | `filesearch build` |
 | Names containing any of several words | `filesearch spandrel esrgan einops` |
+| Words next to each other, as one phrase | `filesearch "date sheet"` |
 | Names containing all of them | `filesearch --all real esrgan` |
 | `*` and `?` match the whole name, as in Explorer (`[` is a plain character) | `filesearch *.gguf` |
+| Part of a path | `filesearch System32\notepad.exe` |
+| Leave a word out | `filesearch readme --not node_modules` |
+| Only one type, or one kind of thing | `filesearch report --ext pdf`, `filesearch epic --kind pictures` |
+| Newest first (or `size`, `name`, `path`) | `filesearch report --sort date` |
 | Only inside one folder | `filesearch --in C:\Tools regsearch` |
 | Show every match, not just the first 500 | `filesearch --limit 0 python` |
 | The Sonar window, opened on a folder | `filesearch here C:\Tools` |
@@ -20,15 +25,27 @@ Finds any file or folder on a drive by name, in about 0.01 s, without walking th
 | Add the Ctrl+Alt+F shortcut and "Fast search here" to the right-click menu | `filesearch shell-install` (and `shell-uninstall`) |
 | Optional: catch up every 30 minutes | `filesearch keep-current on` (and `off`, `status`) |
 
-Matching ignores case in any alphabet. Folders are shown with a trailing `\`. Paths go to stdout, one per line, and the summary (how many, how long, any warning) goes to stderr, so the paths can be piped or saved on their own. Up to 20,000 matches are sorted by path; past that they are shown in index order and the count is still exact.
+Matching ignores case in any alphabet. Folders are shown with a trailing `\`. Paths go to stdout, one per line, and the summary (how many, how long, any warning) goes to stderr, so the paths can be piped or saved on their own.
+
+## Which results come first
+
+The best match first, judged by three things together:
+
+- **How well the name fits.** The very name, then names starting with it, then names with it as a word, then as part of a word. Letters that only meet by accident, such as `epic` in `CapturePicker`, come last. Of two names that fit alike, the shorter one wins.
+- **What it is.** Pictures, PDFs, programs, other documents, video and audio come in that order, before every other kind of file. Folders sit among them.
+- **Where it is.** Your own folders and installed programs come before the insides of Windows and other programs. Caches, `WinSxS`, `node_modules`, the Recycle Bin and temp folders go to the end.
+
+A phrase also matches names that use `_`, `-`, `.` or nothing in place of the space, so `"date sheet"` finds `Date_Sheet.xlsx` and `DateSheet.pdf`. `--sort path` gives the plain A to Z list. `--sort date` and `--sort size` look up the 20,000 best matches on the disk, and the summary says so when there were more.
+
+Matches in folders the index no longer has are left out and the summary says how many. When the index has a blind spot (see [Staying current](#staying-current)), each result is also checked on the disk before it is shown. With a limit, only the 50,000 best names of a very broad search are ranked in full, and its count can include a few such leftovers. `--limit 0` ranks every one.
 
 ## How it works
 
 - **Build.** An elevated helper reads the drive's file table with `FSCTL_QUERY_FILE_LAYOUT` and writes every name to an SQLite file in `%LOCALAPPDATA%\Sonar`. This is the only step that needs administrator rights. It includes folders a normal user can't open, such as `WindowsApps`.
 - **Every name, including hard links.** Windows' own files in `WinSxS` are also linked into `System32` and `Program Files`, and uv links packages from its cache into each environment. The usual enumeration call (`FSCTL_ENUM_USN_DATA`) returns one name per file, so it can't find `C:\Windows\System32\notepad.exe`. The file-layout call returns all of them and is just as fast. Old 8.3 short names are left out.
 - **Full-text index.** Next to the names sits SQLite's FTS5 trigram index: every 3-letter piece of every name. A search for `notepad` asks for names holding `not`, `ote`, `tep`, `epa` and `pad`, which reads a few pages instead of 1.5 million names. Each candidate is then checked exactly in Python, because the pieces could appear in another order, so the index changes the speed and never the results. The tests run 16 kinds of search through the index and through a full scan and require the same answer.
-- **Short terms still scan.** A term under 3 letters, or a wildcard pattern with no 3 plain letters in a row (`*.?`), has nothing to look up, so it reads every name (about 1 s at worst), and the output says so. With `--all`, one long term is enough to use the index.
-- **Paths.** Full paths are rebuilt by following each match's parent folder links, with a cache. When there are too many matches to sort, only the rows that will be shown get a path.
+- **Short terms still scan.** A term under 3 letters, or a wildcard pattern with no 3 plain letters in a row (`*.?`), has nothing to look up, so it reads and ranks every name (about 7 s for a single letter), and the output says so. With `--all`, one long term is enough to use the index.
+- **Paths.** Full paths are rebuilt by following each match's parent folder links, with a cache. They are read hundreds at a time.
 
 ## Staying current
 
@@ -42,12 +59,20 @@ So there is one optional piece that runs without you. `filesearch keep-current o
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="window-dark.png">
-  <img src="window.png" alt="The Sonar window's Files tab searching C:\Windows for notepad.exe">
+  <img src="window.png" alt="The Sonar window's Files tab searching C:\Program Files\Docker for docker desktop">
 </picture>
 
 The window has three tabs along the top: **Files**, **Registry** and **Clean room**. The other two are regsearch and cleanroom in the window, described in [regsearch.md](regsearch.md#in-the-window) and [cleanroom.md](cleanroom.md#in-the-window). This section is about Files.
 
-Results change as you type. The window follows the Windows light or dark setting: deep navy with matches in green when Windows is dark, white and pale blue with matches marked in orange when it is light. Under the search box, **All of C:** and **Only C:\Windows** (or whichever folder it was opened on) switch between the whole drive and that folder, and **Every word must match** finds only names that hold all the words, like `--all`. The line at the bottom says when the index last caught up.
+Results change as you type. The window follows the Windows light or dark setting: deep navy with matches in green when Windows is dark, white and pale blue with matches marked in orange when it is light. Under the search box, **All of C:** and **Only C:\Windows** (or whichever folder it was opened on) switch between the whole drive and that folder. Beside them are three choices:
+
+- **As one phrase**: what you type is one piece, spaces included. Or **Every word**, in any order, or **Any word**.
+- **Everything**, or only folders, programs, documents, pictures, video or audio.
+- **Best match first**, or by name, by folder, newest or largest first.
+
+The box also takes `"exact words"` in quotes, `-word` to leave a word out, `ext:pdf,docx`, and a path or part of one. Each row shows the size and when the file last changed, and more results load as you scroll. When nothing on the drive holds what you typed, the window shows the closest names instead (`notepda` finds Notepad) and says so. The commands never guess. Coming back to the window after a few seconds searches again, so files made or deleted meanwhile are right.
+
+ The line at the bottom says when the index last caught up.
 
 The arrow beside **All of C:** (or Alt+Down) lists the PC's fixed drives, each with its file system and how fresh its index is, and picking one searches it. A drive with no index yet offers to build one, which takes one Windows prompt and about 30 s. A drive Sonar can't search says why: one that isn't NTFS (FAT32 or exFAT) has no file table to read, and one locked with BitLocker has to be unlocked first.
 
@@ -62,7 +87,8 @@ Press **Ctrl+Alt+F** anywhere to open it for the whole system drive (usually C:)
 | Key | What it does |
 |---|---|
 | Up, Down, Page Up, Page Down | move through results without leaving the search box |
-| Enter, or double-click | show the result in Explorer |
+| Ctrl+Home, Ctrl+End | the first or the last result |
+| Enter, or double-click | show the result in Explorer (pressed right after typing, it waits for the new results) |
 | Ctrl+Enter | open it |
 | Ctrl+Shift+C | copy its full path |
 | Esc | clear the box, or close the window when it is already empty |
@@ -92,15 +118,15 @@ C: held 1,498,102 files and folders, plus 82,867 extra names of hard-linked file
 | Index on disk | 182 MB: 86 MB of names, 96 MB of full-text index |
 | Memory when not searching | 0 MB |
 
-`python bench/bench_files.py`: each search runs as its own process three times; the middle time and the highest peak memory are shown. Figures in brackets are from before the full-text index.
+`python bench/bench_files.py`: each search runs as its own process three times; the middle time and the highest peak memory are shown. Figures in brackets are from before the full-text index. The first five were measured again once results were ranked, with the PC in use. Scoring every match is what makes `python` and `e` slower than an unranked list would be.
 
 | Search | Whole command | Search itself | Peak memory | Matches |
 |---|---:|---:|---:|---:|
-| `filesearch spandrel esrgan einops` | 0.15 s (0.56) | 0.01 s (0.43) | 28 MB | 7 |
-| `filesearch notepad.exe` | 0.15 s (0.33) | 0.01 s (0.20) | 28 MB | 18 |
-| `filesearch *.gguf` | 0.15 s (0.32) | 0.00 s (0.20) | 28 MB | 0 |
-| `filesearch python` | 0.25 s (0.61) | 0.10 s (0.45) | 39 MB | 44,827 |
-| `filesearch e` (one letter, still a full scan) | 1.04 s (1.13) | 0.87 s (0.99) | 33 MB | 1,051,650 |
+| `filesearch spandrel esrgan einops` | 0.37 s (0.56) | 0.01 s (0.43) | 32 MB | 3 |
+| `filesearch notepad.exe` | 0.21 s (0.33) | 0.01 s (0.20) | 32 MB | 11 |
+| `filesearch *.gguf` | 0.21 s (0.32) | 0.00 s (0.20) | 32 MB | 0 |
+| `filesearch python` | 0.60 s (0.61) | 0.37 s (0.45) | 71 MB | 37,851 |
+| `filesearch e` (one letter, still a full scan) | 7.21 s (1.13) | 6.93 s (0.99) | 90 MB | 1,541,019 |
 | For comparison: `dir C:\*notepad.exe* /s /b /a` | 98.8 s | | | 17 |
 
 `dir` found one fewer because it can't open `WindowsApps`. "Whole command" includes starting Python, about 0.13 s, which is now most of it.

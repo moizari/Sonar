@@ -31,6 +31,7 @@ import os
 import re
 import shutil
 import sqlite3
+import stat
 import struct
 import subprocess
 import sys
@@ -41,6 +42,7 @@ import winreg
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import regsearch as rs  # noqa: E402
+import words as wd  # noqa: E402
 
 kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
 kernel32.CreateFileW.restype = wt.HANDLE
@@ -86,7 +88,8 @@ FILETIME_UNIX = 11644473600
 # source info, security id, attributes, name length, name offset
 REC = struct.Struct("<IHHQQqqIIIIHH")
 
-SORT_CAP = 20000      # sort results by path when there are at most this many
+RANK_CAP = 50_000    # rows that get a path and a full rank when a search has a limit
+STAT_CAP = 20_000     # rows looked up on the disk to put them in order of date or size
 VERB = "Sonar.FastSearchHere"
 VERB_PLACES = [r"Software\Classes\Directory\shell", r"Software\Classes\Directory\Background\shell",
                r"Software\Classes\Drive\shell"]
@@ -688,26 +691,6 @@ def gap_text(gap, fix="`filesearch build` fills the gap."):
 # Searching
 # --------------------------------------------------------------------------
 
-def like_pattern(term):
-    """'foo' -> '%foo%' (anywhere in the name); with * or ? the whole name must match."""
-    esc = term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
-    if "*" in term or "?" in term:
-        return esc.replace("*", "%").replace("?", "_")
-    return "%" + esc + "%"
-
-
-def _wild_match(name, term):
-    """* and ? only, as in Explorer: [ is a plain character (as it is to LIKE)."""
-    import fnmatch
-    return fnmatch.fnmatchcase(name.casefold(), term.casefold().replace("[", "[[]"))
-
-
-def _has(name, term):
-    if "*" in term or "?" in term:
-        return _wild_match(name, term)
-    return term.casefold() in name.casefold()
-
-
 class Paths:
     """Rebuilds full paths from parent links, remembering every folder it has seen."""
 
@@ -715,9 +698,26 @@ class Paths:
         self.con, self.root = con, root
         self.cache = {root: drive}
         self.under_cache = {}
+        self.rows = {}
+
+    def load(self, frns):
+        """Read these folders and all they are inside, hundreds per query:
+        several times faster than one by one for a search with many matches."""
+        want = {f for f in frns if f not in self.rows and f != self.root}
+        while want:
+            now = list(want)
+            for i in range(0, len(now), 500):
+                part = now[i:i + 500]
+                marks = ",".join("?" * len(part))
+                self.rows.update({f: None for f in part})   # one the index does not have stays None
+                self.rows.update((f, (parent, name)) for f, parent, name in self.con.execute(
+                    f"SELECT frn, parent, name FROM e WHERE frn IN ({marks})", part))
+            want = {self.rows[f][0] for f in now if self.rows[f]} - self.rows.keys() - {self.root}
 
     def _row(self, frn):
-        return self.con.execute("SELECT parent, name FROM e WHERE frn=?", (frn,)).fetchone()
+        if frn not in self.rows:
+            self.rows[frn] = self.con.execute("SELECT parent, name FROM e WHERE frn=?", (frn,)).fetchone()
+        return self.rows[frn]
 
     def folder(self, frn):
         chain, f = [], frn
@@ -760,9 +760,7 @@ class Paths:
 
 def plain_run(term):
     """The longest stretch of a term with no wildcards in it."""
-    if "*" in term or "?" in term:
-        return max(term.replace("?", "*").split("*"), key=len)
-    return term
+    return max(term.replace("?", "*").split("*"), key=len)
 
 
 def trigram_query(run):
@@ -773,8 +771,16 @@ def trigram_query(run):
     return " AND ".join('"' + p.replace('"', '""') + '"' for p in pieces)
 
 
-def _fts_rows(con, term):
-    q = trigram_query(plain_run(term))
+def fts_query(term):
+    """The full-text query for a compiled term, or None when it has no 3
+    plain letters in a row to look up."""
+    groups = [[p for p in group if len(p) >= 3] for group in term.pieces]
+    if not all(groups):
+        return None
+    return " OR ".join("(" + " AND ".join(trigram_query(p) for p in group) + ")" for group in groups)
+
+
+def _fts_rows(con, q):
     for frn, parent, name, is_dir in con.execute(
             "SELECT e.frn, e.parent, e.name, e.dir FROM fe JOIN e ON e.frn = fe.rowid WHERE fe MATCH ?", (q,)):
         yield ("e", frn), frn, parent, name, is_dir
@@ -784,94 +790,316 @@ def _fts_rows(con, term):
 
 
 def _fts_candidates(con, terms, all_terms):
-    """Rows matching the terms, found through the full-text index and then
-    checked exactly. None when a term is too short for it (under 3 letters
-    without wildcards) and every name has to be scanned instead."""
-    runs = {t: plain_run(t) for t in terms}
-    usable = [t for t in terms if len(runs[t]) >= 3]
+    """Rows matching the compiled terms, found through the full-text index and
+    then checked exactly. None when a term is too short for it (under 3
+    letters without wildcards) and every name has to be scanned instead."""
+    queries = [(t, fts_query(t)) for t in terms]
+    usable = [(t, q) for t, q in queries if q]
     if not usable or (not all_terms and len(usable) < len(terms)):
         return None
     if all_terms:
-        lead = max(usable, key=lambda t: len(runs[t]))
+        _, lead = max(usable, key=lambda tq: max(len(p) for p in tq[0].pieces[0]))
         return ((frn, parent, name, d) for _k, frn, parent, name, d in _fts_rows(con, lead)
-                if all(_has(name, t) for t in terms))
-    return _fts_union(con, terms)
+                if all(t.has(name) for t in terms))
+    return _fts_union(con, usable)
 
 
-def _fts_union(con, terms):
+def _fts_union(con, queries):
     seen = set()
-    for t in terms:
-        for key, frn, parent, name, d in _fts_rows(con, t):
-            if key not in seen and _has(name, t):
+    for t, q in queries:
+        for key, frn, parent, name, d in _fts_rows(con, q):
+            if key not in seen and t.has(name):
                 seen.add(key)
                 yield frn, parent, name, d
 
 
-def search(con, drive, terms, in_folder=None, all_terms=False, limit=500, fts=None):
-    """Returns dict: results [(path, is_dir)], total, sorted, orphans, seconds,
-    method ('index' when the full-text index answered, 'scan' when every name
-    was read). fts=False forces the scan."""
-    t0 = time.time()
-    limit = max(limit or 0, 0)  # 0 (or less) means no limit
-    meta = read_meta(con)
-    root = int(meta["root"])
-    rows = None
-    if fts is not False and has_fts(con):
-        rows = _fts_candidates(con, terms, all_terms)
-    method = "index" if rows is not None else "scan"
-    if rows is None:
-        rows = _scan_rows(con, terms, all_terms)
-    paths = Paths(con, drive, root)
-    target = None
-    if in_folder:
-        folder = norm_folder(in_folder)
-        if len(folder.rstrip("\\")) > 2:
-            target = s64(id_of_path(folder))
-    kept, total = [], 0
-    for _frn, parent, name, is_dir in rows:
-        if target is not None and not paths.under(parent, target):
-            continue
-        total += 1
-        if len(kept) < SORT_CAP:
-            kept.append((parent, name, is_dir))
-    results, orphans = [], 0
-    is_sorted = total <= SORT_CAP
-    for parent, name, is_dir in kept:
-        if not is_sorted and limit and len(results) >= limit:
-            break  # too many to sort: paths are needed only for the rows shown
-        base = paths.folder(parent)
-        if base is None:
-            orphans += 1
-            continue
-        results.append((base + "\\" + name, bool(is_dir)))
-    if is_sorted:
-        results.sort(key=lambda r: r[0].lower())
-    if limit:
-        results = results[:limit]
-    return {"results": results, "total": total, "sorted": is_sorted, "orphans": orphans,
-            "seconds": time.time() - t0, "method": method}
-
-
 def _scan_rows(con, terms, all_terms):
     """Every name read and tested: for terms too short for the full-text index."""
-    ascii_terms = [t for t in terms if t.isascii()]
-    other_terms = [t for t in terms if not t.isascii()]
-    joiner = " AND " if all_terms else " OR "
     conds, params = [], []
-    for t in ascii_terms:
-        conds.append("name LIKE ? ESCAPE '\\'")
-        params.append(like_pattern(t))
-    if other_terms:
-        # SQLite's LIKE ignores case for English letters only, so other
-        # alphabets are matched in Python (slower, still under a second).
-        con.create_function("fs_has", 2, lambda n, t: 1 if _has(n, t) else 0, deterministic=True)
-        for t in other_terms:
+    for i, t in enumerate(terms):
+        if t.low.isascii() and not t.wild and not t.rx and t.folder is None:
+            conds.append("name LIKE ? ESCAPE '\\'")
+            params.append("%" + t.name.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%")
+        else:
+            # Tested in Python: SQLite's LIKE ignores case for English letters
+            # only, and knows nothing of phrases (slower, still a second or two).
             conds.append("fs_has(name, ?)")
-            params.append(t)
-    where = joiner.join(conds)
+            params.append(i)
+    con.create_function("fs_has", 2, lambda n, i: 1 if terms[i].has(n) else 0, deterministic=True)
+    where = (" AND " if all_terms else " OR ").join(conds)
     sql = (f"SELECT frn, parent, name, dir FROM e WHERE {where} "
            f"UNION ALL SELECT frn, parent, name, 0 FROM x WHERE {where}")
     return con.execute(sql, params + params)
+
+
+# --- what is worth showing first ---
+
+KINDS = {   # what --kind and the window's menu offer, by extension (folders aside)
+    "folders": frozenset(),
+    "programs": frozenset("exe lnk msi msix appx bat cmd com ps1 url appref-ms".split()),
+    "documents": frozenset("pdf doc docx docm rtf odt txt md tex xls xlsx xlsm xlsb csv ods ppt pptx pps ppsx odp "
+                           "epub one".split()),
+    "pictures": frozenset("jpg jpeg jfif png gif bmp webp svg ico tif tiff heic heif avif raw cr2 cr3 nef arw dng "
+                          "psd ai".split()),
+    "video": frozenset("mp4 mkv mov avi wmv webm m4v mpg mpeg flv ts m2ts 3gp".split()),
+    "audio": frozenset("mp3 wav flac m4a aac ogg opus wma aiff mid".split()),
+}
+SORTS = ("best", "name", "path", "date", "size")
+
+# Copies, caches and Windows' own stores: found, but listed after everything else.
+CLUTTER = re.compile(
+    r"\\(?:winsxs|servicing|softwaredistribution|\$recycle\.bin|\$windows\.~\w+|windows\.old|installer"
+    r"|system volume information|containers\\layers|node_modules|site-packages|__pycache__|\.git|temp|\.?tmp"
+    r"|[\w .]*cache(?:s|2|d\w+)?)\\", re.IGNORECASE)
+START_PLACES = re.compile(r"\\(?:start menu|desktop)\\", re.IGNORECASE)
+IN_THE_BACK = re.compile(
+    r"^.:\\(?:windows|programdata|program files(?: \(x86\))?|users\\(?:default|public|all users))\\"
+    r"|\\(?:appdata|\.[^\\]+)\\", re.IGNORECASE)
+PROGRAM_HOMES = re.compile(r"^.:\\program files(?: \(x86\))?\\(?!windowsapps\\)|\\appdata\\local\\programs\\",
+                           re.IGNORECASE)
+HOME = os.path.expanduser("~").lower() + "\\"
+
+
+def place_rank(folder):
+    """(for a file, for a program): how far down things in this folder belong.
+    Your own files and the places programs live come first, the insides of
+    programs and Windows after them, and clutter past everything else. A
+    shorter path wins a near tie."""
+    f = folder + "\\"
+    deep = min(folder.count("\\"), 12) / 2
+    if CLUTTER.search(f):
+        return 100 + deep, 100 + deep
+    if START_PLACES.search(f):
+        return (deep + 15 if "\\start menu\\" in f.lower() else deep - 3), 0
+    if PROGRAM_HOMES.search(f):
+        return deep + 30, deep - 3
+    if IN_THE_BACK.search(f):
+        return deep + 30, deep + 4
+    if f.lower().startswith(HOME):
+        deep -= 3
+    return deep, deep
+
+
+def extension(name):
+    return name.rpartition(".")[2].lower() if "." in name else ""
+
+
+def is_program(name):
+    return name[-4:].lower() in (".exe", ".lnk")
+
+
+# What people look for, in this order, before any other kind of file.
+KIND_COST = {ext: cost for cost, exts in (
+    (4, KINDS["audio"]), (3.5, KINDS["video"]), (3, KINDS["documents"]),
+    (2, "exe lnk msi msix appx url appref-ms".split()), (1, ["pdf"]), (0, KINDS["pictures"])) for ext in exts}
+FOLDER_COST, OTHER_COST = 2.5, 40
+
+
+def kind_rank(name, is_dir, fit, typed_ext=""):
+    """How far down this kind of thing belongs. typed_ext: the extension
+    given in the search itself, which makes that kind the one wanted."""
+    if is_dir:
+        return FOLDER_COST - (8 if fit == wd.WHOLE else 0)
+    ext = extension(name)
+    return 0 if typed_ext and ext == typed_ext else KIND_COST.get(ext, OTHER_COST)
+
+
+class Cancelled(Exception):
+    """The search was told to stop: a newer one is waiting."""
+
+
+_pool = None
+
+
+def _look(path):
+    try:
+        st = os.lstat("\\\\?\\" + path)     # this form also takes paths over 260 letters
+    except OSError as e:
+        return None if getattr(e, "winerror", None) in (2, 3) else (None, None)
+    except ValueError:
+        return None, None
+    return (None if stat.S_ISDIR(st.st_mode) else st.st_size), st.st_mtime
+
+
+def look(paths):
+    """What is on the disk now, for each path: (size, time changed), None when
+    it is gone, or (None, None) when Windows won't say. A folder's size is
+    None. Eight at a time: about 20 µs each, a tenth of one by one."""
+    global _pool
+    if len(paths) < 16:
+        return [_look(p) for p in paths]
+    if _pool is None:
+        from concurrent.futures import ThreadPoolExecutor
+        _pool = ThreadPoolExecutor(8)
+    pieces = [paths[i:i + 50] for i in range(0, len(paths), 50)]
+    return [x for piece in _pool.map(lambda ps: [_look(p) for p in ps], pieces) for x in piece]
+
+
+def take_page(r, n, check):
+    """Move the next n rows (None: all) from r["rest"] to r["results"]. With
+    check, each is looked up on the disk first, and one that is gone is left
+    out and off the count. Returns the rows added."""
+    rows, rest = [], r["rest"]
+    pos = 0
+    while pos < len(rest) and (n is None or len(rows) < n):
+        part = rest[pos:pos + (n - len(rows))] if n is not None else rest[pos:]
+        pos += len(part)
+        if check:
+            new = [p for p, _ in part if p not in r["info"]]
+            r["info"].update(zip(new, look(new)))
+            kept = [row for row in part if r["info"][row[0]] is not None]
+            r["gone"] += len(part) - len(kept)
+            r["total"] -= len(part) - len(kept)
+            part = kept
+        rows += part
+    r["rest"] = rest[pos:]
+    r["results"] += rows
+    return rows
+
+
+def search(con, drive, terms, in_folder=None, all_terms=False, limit=500, fts=None, exclude=(), exts=(), kind=None,
+           sort="best", check=False, cancel=None):
+    """Finds names holding any of the terms (all_terms: every one). Returns a
+    dict: results [(path, is_dir)], best match first unless sort says
+    otherwise, info {path: (size, time changed)} for those looked up, rest
+    (the rows after limit, for take_page), total, sorted (False when only the
+    best STAT_CAP were put in order of date or size), orphans, gone, seconds,
+    and method ('index' when the full-text index answered, 'scan' when every
+    name was read). exclude: words that must not be in the name or its
+    folder. exts, kind: keep these files only. check: leave out what is no
+    longer on the disk. fts=False forces the scan. cancel() is asked now and
+    then, and True stops the search with Cancelled."""
+    t0 = time.time()
+    limit = max(limit or 0, 0) or None  # 0 (or less) means no limit
+    root = int(read_meta(con)["root"])
+    ready = [wd.compiled(t) for t in terms]
+    without = [wd.compiled(t) for t in exclude]
+    rows = _fts_candidates(con, ready, all_terms) if fts is not False and has_fts(con) else None
+    method = "index" if rows is not None else "scan"
+    if rows is None:
+        rows = _scan_rows(con, ready, all_terms)
+    paths = Paths(con, drive, root)
+    target, inside = None, ""
+    if in_folder:
+        folder = norm_folder(in_folder)
+        if len(folder.rstrip("\\")) > 2:
+            target, inside = s64(id_of_path(folder)), folder.rstrip("\\")
+    exts, of_kind = frozenset(exts), KINDS[kind] if kind else None
+    typed_ext = extension(terms[0]) if len(terms) == 1 else ""
+    by_path = any(t.folder is not None for t in ready)
+    # Every row gets a rank from its name alone. When there are far more than
+    # anyone will look at, only the best of them go on to get a path.
+    may_cut = limit is not None and not by_path and not without
+    kept, total, worst = [], 0, float("inf")
+    for _frn, parent, name, is_dir in rows:
+        if of_kind is not None and (not is_dir if kind == "folders" else is_dir or extension(name) not in of_kind):
+            continue
+        if exts and (is_dir or extension(name) not in exts):
+            continue
+        if target is not None and not paths.under(parent, target):
+            continue
+        total += 1
+        rank, fit = wd.name_rank(name, ready)
+        rank += kind_rank(name, is_dir, fit, typed_ext)
+        if rank <= worst:
+            kept.append((rank, len(name), parent, name, is_dir, fit))
+        if not total % 2048:
+            if cancel and cancel():
+                raise Cancelled
+            if may_cut and len(kept) >= 2 * RANK_CAP:
+                kept.sort()
+                del kept[RANK_CAP:]
+                worst = kept[-1][0]   # nothing ranked further down can still get in
+    if may_cut and len(kept) > RANK_CAP:
+        kept.sort()
+        del kept[RANK_CAP:]
+    if cancel and cancel():
+        raise Cancelled
+    found, orphans, places, seen = [], 0, {}, set()
+    paths.load({row[2] for row in kept})
+    for i, (rank, length, parent, name, is_dir, fit) in enumerate(kept):
+        if cancel and not i % 2048 and cancel():
+            raise Cancelled
+        base = paths.folder(parent)
+        if base is None:
+            orphans += 1
+            total -= 1
+            continue
+        if by_path:
+            fits = (t.has(name) and t.in_folder(base) for t in ready)
+            if not (all(fits) if all_terms else any(fits)):
+                total -= 1
+                continue
+        path = base + "\\" + name
+        if without and any(t.low in path[len(inside):].casefold() or t.has(name) for t in without):
+            total -= 1
+            continue
+        if path in seen:   # listed under an old ID and a new one
+            total -= 1
+            continue
+        seen.add(path)
+        if parent not in places:
+            places[parent] = place_rank(base) + (bool(START_PLACES.search(base + "\\")),)
+        for_file, for_program, for_links = places[parent]
+        program = not is_dir and is_program(name)
+        if program and not for_links and name[-4:].lower() == ".lnk":   # a shortcut in Recent or Links is just a file
+            rank, program = rank + 20, False
+        elif is_dir and fit != wd.WHOLE and CLUTTER.search("\\" + name + "\\"):
+            rank += 100
+        found.append(((rank + (for_program if program else for_file), length, path.lower()), path, bool(is_dir)))
+    del kept
+    r = {"results": [], "info": {}, "total": total, "sorted": True, "orphans": orphans, "gone": 0, "method": method}
+    if sort == "name":
+        found.sort(key=lambda f: (wd.natural(f[1].rpartition("\\")[2]), wd.natural(f[1])))
+    elif sort == "path":
+        found.sort(key=lambda f: wd.natural(f[1]))
+    else:
+        found.sort()
+    r["rest"] = [(path, is_dir) for _, path, is_dir in found]
+    if sort in ("date", "size"):
+        best = [p for p, _ in r["rest"][:STAT_CAP]]
+        for i in range(0, len(best), 2000):
+            if cancel and cancel():
+                raise Cancelled
+            r["info"].update(zip(best[i:i + 2000], look(best[i:i + 2000])))
+        r["sorted"] = total <= STAT_CAP
+        col = 1 if sort == "date" else 0
+
+        def newest(row):
+            v = (r["info"].get(row[0]) or (None, None))[col]
+            return -1 if v is None else v
+
+        r["rest"] = sorted(r["rest"][:STAT_CAP], key=newest, reverse=True) + r["rest"][STAT_CAP:]
+    take_page(r, limit, check or sort in ("date", "size"))
+    r["seconds"] = time.time() - t0
+    return r
+
+
+def find(con, drive, q, guess=True, **kw):
+    """search() for a words.Query. When nothing at all holds what was typed
+    (and guess is on), the closest there is, with r["closest"] saying what was looked for
+    instead: the same words in any order, one wrong letter, any one of the
+    words, then the start of the word."""
+    r = search(con, drive, q.terms, all_terms=q.every, exclude=q.without, exts=q.exts, **kw)
+    if r["results"] or not guess or any(getattr(t, "exact", False) or wd.compiled(t).wild or wd.compiled(t).folder is not None
+                           for t in q.terms):
+        return r
+    parts = [w for t in q.terms for w in t.split()]
+    tries = []
+    if len(parts) > 1:
+        tries = [(parts, True), (parts, False)]
+    elif parts:
+        word = parts[0]
+        if len(word) >= 6:
+            tries.append(([wd.Near(word)], True))
+        tries += [([word[:n]], True) for n in range(len(word) - 1, max(2, len(word) // 2 - 1), -1)]
+    for terms, every in tries:
+        close = search(con, drive, terms, all_terms=every, exclude=q.without, exts=q.exts, **kw)
+        if close["results"]:
+            close["closest"] = terms
+            close["seconds"] += r["seconds"]
+            return close
+    return r
 
 
 # --------------------------------------------------------------------------
@@ -1105,7 +1333,7 @@ def no_index_text(drive):
     return f"No index of {drive} yet. `filesearch build` makes one (it asks for administrator rights once)."
 
 
-def run_search(drive, terms, in_folder=None, all_terms=False, limit=500, do_update=True, out=rs.note):
+def run_search(drive, terms, in_folder=None, all_terms=False, limit=500, do_update=True, out=rs.note, **kw):
     con = open_index(drive)
     if con is None:
         out(no_index_text(drive))
@@ -1115,7 +1343,9 @@ def run_search(drive, terms, in_folder=None, all_terms=False, limit=500, do_upda
             out("Adding the full-text index to the file index (once, about 10 s)...")
             ensure_fts(con)
         st = try_update(con, drive) if do_update else None
-        r = search(con, drive, terms, in_folder, all_terms, limit)
+        # Only an index with a hole in it can list what is no longer there.
+        check = bool(index_gap(read_meta(con)) or (st or {}).get("error"))
+        r = search(con, drive, terms, in_folder, all_terms, limit, check=check, **kw)
         r["update"] = st
         r["meta"] = read_meta(con)
         return r
@@ -1131,14 +1361,16 @@ def print_results(r, out=print, say=rs.note, numbered=False, stats=False):
         out(f"{i:>4}  {line}" if numbered else line)
     shown, total = len(r["results"]), r["total"]
     if total > shown:
-        order = "" if r["sorted"] else " Too many to sort, so they are in index order."
+        order = "" if r["sorted"] else f" Only the best {STAT_CAP:,} were looked up and put in order."
         say(f"Showing {shown:,} of {total:,}.{order} Narrow the search, or use --limit 0.")
     line = f"{rs.plural(total, 'match', 'matches')} in {r['seconds']:.2f} s."
     if r.get("method") == "scan":
         line += " Short words read every name: a word of 3 or more letters is instant."
     say(line)
     if r["orphans"]:
-        say(f"Skipped {rs.plural(r['orphans'], 'match', 'matches')} in folders the index no longer has.")
+        say(f"Left out {rs.plural(r['orphans'], 'match', 'matches')} in folders the index no longer has.")
+    if r.get("gone"):
+        say(f"Left out {rs.plural(r['gone'], 'match', 'matches')} no longer on the disk.")
     meta, st = r["meta"], r["update"] or {}
     gap = index_gap(meta)
     if st.get("error"):
@@ -1187,7 +1419,10 @@ def cmd_here(folder):
             subprocess.Popen(f'explorer /select,"{last[int(q) - 1][0]}"')
             continue
         try:
-            r = run_search(drive, q.split(), in_folder=folder, limit=200)
+            asked = wd.read_query(q)
+            if not asked.terms:
+                continue
+            r = run_search(drive, asked.terms, folder, asked.every, 200, exclude=asked.without, exts=asked.exts)
         except Exception as e:  # keep the window open so the message can be read
             print(f"Search failed: {e}")
             return _pause_and_fail()
@@ -1575,6 +1810,12 @@ def _main(argv=None):
     p.add_argument("--in", dest="in_folder", metavar="FOLDER", help="only inside this folder")
     p.add_argument("--drive", metavar="D:", help="the drive to search (default: the --in folder's drive, or C:)")
     p.add_argument("--all", action="store_true", help="names must hold every word, not just one")
+    p.add_argument("--not", dest="without", action="append", default=[], metavar="WORD",
+                   help="leave out names and folders holding this; repeat for more")
+    p.add_argument("--ext", action="append", default=[], metavar="EXT", help="only files of this type, such as pdf")
+    p.add_argument("--kind", choices=list(KINDS), help="only one kind of thing")
+    p.add_argument("--sort", choices=SORTS, default="best",
+                   help="best match first (the default), or by name, path, date (newest first) or size (largest first)")
     p.add_argument("--limit", type=int, default=500, metavar="N", help="most results to show (default 500, 0 for all)")
     p.add_argument("--no-update", action="store_true", help="search the index as it is, without catching up first")
     p.add_argument("--stats", action="store_true", help="also show the catch-up time and peak memory")
@@ -1597,7 +1838,9 @@ def _main(argv=None):
     except ValueError as e:
         print(f"filesearch: {e}", file=sys.stderr)
         return 2
-    r = run_search(drive, a.terms, a.in_folder, a.all, a.limit, not a.no_update)
+    exts = [e.strip(". ").lower() for given in a.ext for e in given.split(",") if e.strip(". ")]
+    r = run_search(drive, a.terms, a.in_folder, a.all, a.limit, not a.no_update, exclude=a.without, exts=exts,
+                   kind=a.kind, sort=a.sort)
     if r is None:
         return 2
     print_results(r, stats=a.stats)
@@ -1608,9 +1851,12 @@ EXAMPLES = r"""
 examples:
   filesearch notepad.exe             names holding these letters, anywhere on C:
   filesearch spandrel esrgan         names holding either word
+  filesearch "date sheet"            in quotes, words are one phrase (also finds Date_Sheet, DateSheet)
   filesearch --all real esrgan       names holding both
   filesearch *.gguf                  * and ? match the whole name, as in Explorer
   filesearch --in C:\Tools x         only inside one folder
+  filesearch System32\notepad.exe    a \ looks at the folder too
+  filesearch report --ext pdf --sort date
 
 commands:
   filesearch build             make the index of C: (once; asks for administrator rights)

@@ -16,7 +16,7 @@ Plain Python, standard library only. No service, and nothing running in the back
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/window-dark.png">
-  <img src="docs/window.png" alt="The Sonar window's Files tab searching C:\Windows for notepad.exe">
+  <img src="docs/window.png" alt="The Sonar window's Files tab searching C:\Program Files\Docker for docker desktop">
 </picture>
 
 ## Why
@@ -55,6 +55,7 @@ cd Sonar
 # files
 .\filesearch.cmd build                         # once; asks for administrator rights
 .\filesearch.cmd notepad.exe
+.\filesearch.cmd "date sheet" --kind documents  # a phrase, best match first
 .\filesearch.cmd here C:\Tools                 # the Sonar window, opened on a folder
 .\filesearch.cmd shell-install                 # optional: Ctrl+Alt+F and a right-click entry
 ```
@@ -105,6 +106,7 @@ src/
   filesearch.py         file index, change journal, right-click entry
   filesearch_window.py  the Sonar window, its tabs and the Files tab
   regsearch_window.py   the Registry tab
+  words.py              what counts as a match, and which matches come first
   cleanroom_window.py   the Clean room tab
   console.py            a console inside the window (ConPTY), for the Clean room tab
   shellicon.py          the icon Windows shows for a file, as a PNG

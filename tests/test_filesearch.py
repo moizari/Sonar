@@ -24,6 +24,7 @@ SRC = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 
 sys.path.insert(0, SRC)
 import cleanroom as cr  # noqa: E402
 import filesearch as fs  # noqa: E402
+import words as wd  # noqa: E402
 
 ROOT = 0x0005000000000005
 HIGH = 0x8001000000000300          # a file ID with the top bit set (stored signed)
@@ -202,7 +203,7 @@ class SearchTests(IndexCase):
 
     def test_substring_any_case(self):
         self.assertEqual(self.find("README")[0], [r"C:\Users\alex\Tools\readme.TXT"])
-        self.assertEqual(self.find("readme", "notes")[0],
+        self.assertEqual(self.find("readme", "notes", sort="path")[0],
                          [r"C:\Users\alex\Tools\readme.TXT", r"C:\Users\alex\Ünïcode Dir\notes.txt"])
 
     def test_all_terms(self):
@@ -245,7 +246,7 @@ class SearchTests(IndexCase):
         real = fs.id_of_path
         fs.id_of_path = lambda p: 103
         try:
-            paths, r = self.find("dll", "txt", in_folder=r"C:\Users\alex\Ünïcode Dir")
+            paths, r = self.find("dll", "txt", in_folder=r"C:\Users\alex\Ünïcode Dir", sort="path")
         finally:
             fs.id_of_path = real
         self.assertEqual(paths, [r"C:\Users\alex\Ünïcode Dir\alias.dll", r"C:\Users\alex\Ünïcode Dir\notes.txt"])
@@ -268,18 +269,13 @@ class SearchTests(IndexCase):
 
     def test_folder_lost_from_index_is_counted_not_guessed(self):
         paths, r = self.find("orphan")
-        self.assertEqual((paths, r["orphans"], r["total"]), ([], 1, 1))
+        self.assertEqual((paths, r["orphans"], r["total"]), ([], 1, 0))
 
-    def test_too_many_to_sort(self):
-        old = fs.SORT_CAP
-        fs.SORT_CAP = 2
-        try:
-            _, r = self.find("t")
-        finally:
-            fs.SORT_CAP = old
+    def test_too_many_to_look_up_for_a_date_order(self):
+        with mock.patch.object(fs, "STAT_CAP", 2), mock.patch.object(fs, "look", lambda ps: [(1, 1.0)] * len(ps)):
+            every, r = self.find("t", sort="date")
         self.assertFalse(r["sorted"])
-        self.assertGreater(r["total"], 2)
-        self.assertEqual(len(r["results"]), 2)
+        self.assertEqual(r["total"], len(every))   # the rest still follow
 
 
 class CommandLineSearchTests(IndexCase):
@@ -289,6 +285,9 @@ class CommandLineSearchTests(IndexCase):
         super().setUp()
         self.saved = fs.db_path, fs.query_journal
         fs.db_path = lambda drive: self.db
+        there = mock.patch.object(fs, "look", lambda paths: [(1, 1.0)] * len(paths))   # the drive is made up
+        there.start()
+        self.addCleanup(there.stop)
 
     def tearDown(self):
         fs.db_path, fs.query_journal = self.saved
@@ -799,6 +798,9 @@ class WindowTests(IndexCase):
         self.saved = fs.db_path, fs.update
         fs.db_path = lambda drive: self.db
         fs.update = lambda con, drive: {"gap": None, "updated": 0, "removed": 0, "seconds": 0}
+        there = mock.patch.object(fs, "look", lambda paths: [(1, 1.0)] * len(paths))   # the drive is made up
+        there.start()
+        self.addCleanup(there.stop)
 
     def tearDown(self):
         fs.db_path, fs.update = self.saved
@@ -809,8 +811,8 @@ class WindowTests(IndexCase):
         posted, done = queue.Queue(), []
         s = self.fw.Searcher("C:", posted.put, lambda *a, **k: None, lambda seq, r: done.append((seq, r)))
         s.start()
-        s.submit(1, ["t"], None, False)          # a slow kind of search (every name read)...
-        s.submit(2, ["readme"], None, False)     # ...replaced at once by a newer one
+        s.submit(1, wd.read_query("t"), None)          # a slow kind of search (every name read)...
+        s.submit(2, wd.read_query("readme"), None)     # ...replaced at once by a newer one
         deadline = time.time() + 10
         while time.time() < deadline and not any(seq == 2 for seq, _ in done):
             try:
@@ -829,14 +831,14 @@ class WindowTests(IndexCase):
         posted, done = queue.Queue(), []
         s = self.fw.Searcher("C:", posted.put, lambda *a, **k: None, lambda seq, r: done.append((seq, r)))
         s.start()
-        s.submit(1, ["readme"], r"C:\no\such\sonar\folder", False)   # id_of_path fails: the folder is gone
+        s.submit(1, wd.read_query("readme"), r"C:\no\such\sonar\folder")   # id_of_path fails: the folder is gone
         deadline = time.time() + 10
         while time.time() < deadline and len(done) < 1:
             try:
                 posted.get(timeout=0.1)()
             except queue.Empty:
                 pass
-        s.submit(2, ["readme"], None, False)                       # the next search still runs
+        s.submit(2, wd.read_query("readme"), None)                       # the next search still runs
         while time.time() < deadline and len(done) < 2:
             try:
                 posted.get(timeout=0.1)()
@@ -1091,7 +1093,7 @@ class WindowTests(IndexCase):
                 app = self.fw.App(root, "C:\\Windows", "C:")
                 try:
                     app.header.paint(720)
-                    self.assertTrue(app.header.find_withtag("every"))
+                    self.assertTrue(app.header.find_withtag("how"))
                     app.footer.set_status("Caught up at 19:23", "ok")
                     app.footer.paint(720, 40)
                     app.banner.show("BLIND SPOT", "Changes made between 5 Dec 20:10 and 06:44 may be missing.",

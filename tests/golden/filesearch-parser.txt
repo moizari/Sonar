@@ -4,6 +4,10 @@ argv x
   {"choices": null, "default": "None", "dest": "in_folder", "flags": ["--in"], "hidden": false, "kind": "_StoreAction", "metavar": "FOLDER", "nargs": null, "required": false, "type": null}
   {"choices": null, "default": "None", "dest": "drive", "flags": ["--drive"], "hidden": false, "kind": "_StoreAction", "metavar": "D:", "nargs": null, "required": false, "type": null}
   {"choices": null, "default": "False", "dest": "all", "flags": ["--all"], "hidden": false, "kind": "_StoreTrueAction", "metavar": null, "nargs": 0, "required": false, "type": null}
+  {"choices": null, "default": "[]", "dest": "without", "flags": ["--not"], "hidden": false, "kind": "_AppendAction", "metavar": "WORD", "nargs": null, "required": false, "type": null}
+  {"choices": null, "default": "[]", "dest": "ext", "flags": ["--ext"], "hidden": false, "kind": "_AppendAction", "metavar": "EXT", "nargs": null, "required": false, "type": null}
+  {"choices": ["folders", "programs", "documents", "pictures", "video", "audio"], "default": "None", "dest": "kind", "flags": ["--kind"], "hidden": false, "kind": "_StoreAction", "metavar": null, "nargs": null, "required": false, "type": null}
+  {"choices": ["best", "name", "path", "date", "size"], "default": "'best'", "dest": "sort", "flags": ["--sort"], "hidden": false, "kind": "_StoreAction", "metavar": null, "nargs": null, "required": false, "type": null}
   {"choices": null, "default": "500", "dest": "limit", "flags": ["--limit"], "hidden": false, "kind": "_StoreAction", "metavar": "N", "nargs": null, "required": false, "type": "int"}
   {"choices": null, "default": "False", "dest": "no_update", "flags": ["--no-update"], "hidden": false, "kind": "_StoreTrueAction", "metavar": null, "nargs": 0, "required": false, "type": null}
   {"choices": null, "default": "False", "dest": "stats", "flags": ["--stats"], "hidden": false, "kind": "_StoreTrueAction", "metavar": null, "nargs": 0, "required": false, "type": null}

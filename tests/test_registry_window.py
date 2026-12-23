@@ -34,7 +34,7 @@ class RegistryTabCase(tw.WindowCase):
         self.addCleanup(shutil.rmtree, self.data, True)
         self.tree = tr.sample_tree()
 
-        def live(terms, roots, mode="data", binary=False, jobs=8, api=None):
+        def live(terms, roots, mode="data", binary=False, jobs=8, api=None, stop=None):
             return REAL_LIVE(terms, roots, mode, binary, jobs=2, api=rs.FakeRegistry(self.tree))
 
         def write(path, roots, folders, jobs=8, api=None, progress=True):
@@ -54,7 +54,8 @@ class RegistryTabCase(tw.WindowCase):
     def search(self, app, p, text):
         p.query.set(text)
         p.key("open")
-        self.wait(app, lambda: not p.busy and p.list.state in ("results", "nothing"))
+        self.wait(app, lambda: not p.busy)
+        self.assertIn(p.list.state, ("results", "nothing"), p.list.body)
 
 
 class SearchTests(RegistryTabCase):
@@ -68,15 +69,85 @@ class SearchTests(RegistryTabCase):
 
     def test_enter_searches_keys_names_and_data(self):
         app, p = self.page()
+        p.set_how("any")
         self.search(app, p, "spandrel einops")
         paths = [(m[0], m[1]) for m in p.list.items]
         self.assertIn(("KEY", r"HKCU\Software\Spandrel"), paths)
         self.assertIn(("DATA", r"HKCU\Software\Microsoft\Windows\Run"), paths)
-        self.assertEqual(paths, sorted(paths, key=lambda x: x[1].lower()))
+        keys = [m[1] for m in p.list.items]
+        self.assertEqual(len(set(keys)), sum(a != b for a, b in zip([None] + keys, keys)))   # each key's rows together
         self.assertIn("matches", p.footer.text)
         p.list.paint(680, 420)
         self.assertIn("Open in Registry Editor", tw.texts(p.list))
-        self.assertIn("KEY", tw.texts(p.list))
+        self.assertIn(r"in HKCU\Software", tw.texts(p.list))      # a key's row says where it is
+
+    def test_words_are_a_phrase_until_told_otherwise(self):
+        app, p = self.page()
+        self.search(app, p, "spandrel einops")
+        self.assertEqual(p.list.state, "nothing")
+        self.assertEqual(p.list.action_label, "Match any word")
+        p.list.action()                                       # searches again by itself
+        self.wait(app, lambda: not p.busy and p.list.state == "results")
+        for word in ("spandrel ", "einops "):                 # how many each word found
+            self.assertIn(word, p.footer.text)
+
+    def test_changing_an_option_searches_again(self):
+        app, p = self.page()
+        self.search(app, p, "esrgan")
+        self.assertTrue(any(m[1].startswith("HKLM") for m in p.list.items), p.list.items)
+        p.set_roots(1)
+        self.assertTrue(p.busy)
+        self.wait(app, lambda: not p.busy)
+        self.assertEqual(p.list.state, "results")
+        self.assertTrue(all(m[1].startswith("HKCU") for m in p.list.items), p.list.items)
+
+    def test_the_hint_offers_what_the_window_can_do(self):
+        app, p = self.page()
+        p.set_mode("keys")
+        self.search(app, p, "einops")
+        self.assertEqual(p.list.action_label, "Look in names and data")
+        p.list.action()
+        self.wait(app, lambda: not p.busy and p.list.state == "results")
+        self.search(app, p, "zzzz")
+        self.assertEqual(p.list.action_label, "Look in HKU too")
+        p.list.action()
+        self.wait(app, lambda: not p.busy)
+        self.assertIsNone(p.list.action_label)
+
+    def test_a_scan_can_be_stopped(self):
+        started, stopped = [], []
+
+        def slow(terms, roots, mode, binary, jobs, stop=None):
+            started.append(terms)
+            if not stop.wait(10):
+                self.fail("never told to stop")
+            stopped.append(terms)
+            raise rs.Stopped
+
+        with mock.patch.object(rs, "live_search", slow):
+            app, p = self.page()
+            for how in (lambda: p.list.action(), lambda: p.key("escape")):
+                p.query.set("spandrel")
+                p.key("open")
+                self.assertEqual(p.list.action_label, "Stop")
+                how()
+                self.wait(app, lambda: not p.busy)
+                self.assertEqual((p.list.state, p.list.title), ("start", "Stopped."))
+                self.assertEqual(p.query.get(), "spandrel")      # the words are still there to try again
+            p.key("open")
+            self.wait(app, lambda: len(started) == 3)
+        p.query.set("esrgan")
+        p.key("open")                                            # new words: no waiting for the old scan
+        self.wait(app, lambda: not p.busy and p.list.state == "results")
+        self.assertEqual(len(stopped), 3)
+        self.assertEqual(p.list.terms, ["esrgan"])
+
+    def test_a_word_can_be_left_out(self):
+        app, p = self.page()
+        self.search(app, p, "esrgan")
+        self.assertTrue(any(m[1].startswith("HKLM") for m in p.list.items))
+        self.search(app, p, "esrgan -hklm")
+        self.assertFalse(any(m[1].startswith("HKLM") for m in p.list.items))
 
     def test_nothing_found_says_so(self):
         app, p = self.page()
@@ -114,6 +185,63 @@ class SearchTests(RegistryTabCase):
         self.search(app, p, "spandrel")
         p.key("copy")
         self.assertEqual(app.root.clipboard_get(), p.list.selected()[1])
+
+
+class GroupTests(RegistryTabCase):
+    VALUES = [("NAME", r"HKCU\Software\Big", f"app{i}", str(i), ("app",)) for i in range(9)]
+
+    def test_a_key_heads_its_values_even_when_only_they_match(self):
+        rows = rw.hit_rows([("KEY", r"HKCU\App", None, None, ("app",)), ("NAME", r"HKCU\App", "app", "1", ("app",)),
+                            ("DATA", r"HKCU\X", "a", "app", ("app",))])
+        self.assertEqual([(r[0], r[1]) for r in rows],
+                         [("KEY", r"HKCU\App"), ("NAME", r"HKCU\App"), ("", r"HKCU\X"), ("DATA", r"HKCU\X")])
+
+    def test_a_long_key_is_folded_and_opens_out(self):
+        app, p = self.page()
+        p.list.set_items(rw.hit_rows(self.VALUES), ["app"])
+        self.assertEqual([m[0] for m in p.list.items], [""] + ["NAME"] * 5 + ["MORE"])
+        p.list.paint(680, 420)
+        self.assertIn("4 more values in this key", tw.texts(p.list))
+        p.list.step(6)
+        with mock.patch.object(rw, "open_in_regedit") as opened:
+            p.open_selected()
+        opened.assert_not_called()
+        self.assertEqual([m[2] for m in p.list.items[1:]], [f"app{i}" for i in range(9)])
+        self.assertEqual(p.list.selected()[2], "app5")        # on the first of those that were hidden
+
+    def test_one_value_over_is_shown_not_folded(self):
+        self.assertEqual(len(rw.hit_rows(self.VALUES[:6])), 7)
+
+    def test_double_clicking_a_fold_only_opens_it(self):
+        app, p = self.page()
+        p.list.set_items(rw.hit_rows(self.VALUES), ["app"])
+        with mock.patch.object(p.list, "winfo_height", return_value=600), \
+                mock.patch.object(p.list, "winfo_width", return_value=600), \
+                mock.patch.object(rw, "open_in_regedit") as opened:
+            click = mock.Mock(x=80, y=int(p.list.row_h * 6.5))
+            p.list._press(click)
+            self.assertEqual(len(p.list.items), 10)
+            p.list._double(click)
+        opened.assert_not_called()
+
+    def test_every_match_can_be_reached(self):
+        app, p = self.page()
+        many = [("KEY", rf"HKCU\App{i}", None, None, ("app",)) for i in range(3000)]
+        with mock.patch.object(rs, "live_search", return_value=(many, mock.Mock(keys=3000), 0.1)):
+            self.search(app, p, "app")
+        self.assertEqual(len(p.list.items), 3000)
+        self.assertIn("3,000 matches", p.footer.text)
+
+    def test_the_options_never_run_under_each_other(self):
+        app, p = self.page()
+        for px in (620, 720, 900, 1200):
+            w = int(px * app.s)
+            p.header.paint(w)
+            boxes = [p.header.bbox(t) for t in ("m-data", "m-names", "m-keys", "roots", "how", "index")]
+            for i, a in enumerate(boxes):
+                self.assertLessEqual(a[2], w, px)
+                for b in boxes[i + 1:]:
+                    self.assertTrue(a[2] <= b[0] + 2 or b[2] <= a[0] + 2 or a[3] <= b[1] or b[3] <= a[1], (px, a, b))
 
 
 class RegeditTests(unittest.TestCase):

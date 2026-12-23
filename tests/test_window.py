@@ -36,6 +36,7 @@ class WindowCase(tf.IndexCase):
         super().setUp()
         for name, value in (("db_path", lambda drive: self.db),
                             ("update", lambda con, drive: {"gap": None, "updated": 0, "removed": 0, "seconds": 0}),
+                            ("look", lambda paths: [(1, 1.0)] * len(paths)),
                             ("local_drives", lambda: [dict(d) for d in DRIVES])):
             patch = mock.patch.object(fs, name, value)
             patch.start()

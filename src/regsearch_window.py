@@ -22,15 +22,17 @@ from tkinter import messagebox
 
 import filesearch_window as fw
 import regsearch as rs
+import words as wd
 
 REGEDIT_KEY = r"Software\Microsoft\Windows\CurrentVersion\Applets\Regedit"
 HIVES = {"HKCU": "HKEY_CURRENT_USER", "HKLM": "HKEY_LOCAL_MACHINE", "HKU": "HKEY_USERS",
          "HKCR": "HKEY_CLASSES_ROOT", "HKCC": "HKEY_CURRENT_CONFIG"}
-SHOW_MAX = 500
+FOLD = 5         # values shown of a key with many: the rest are behind a row that opens them
 ROOT_CHOICES = [("HKCU and HKLM\\SOFTWARE", ["HKCU", r"HKLM\SOFTWARE"]), ("HKCU", ["HKCU"]), ("HKLM", ["HKLM"]),
                 ("HKCU, HKLM and HKU", ["HKCU", "HKLM", "HKU"])]
 MODES = [("data", "Names and data"), ("names", "Names"), ("keys", "Key names")]
 WHERE = {"data": "in key names, value names and data", "names": "in key and value names", "keys": "in key names"}
+START = "Type words, then press Enter."
 BAD_NAME = re.compile(r'[\\/:*?"<>|]')
 
 
@@ -61,6 +63,26 @@ def hit_text(m, terms):
     if kind == "NAME":
         return name + (f" = {rs.snippet(text, terms, 80)}" if text else "")
     return f"{name or '(Default)'} = {rs.snippet(text, terms)}"
+
+
+def hit_rows(matches):
+    """The list's rows for tidied matches: each key once, then its values. A
+    key that did not match itself gets a row of kind "" to head them, and
+    values past the first FOLD wait in a row of kind MORE."""
+    rows, i = [], 0
+    while i < len(matches):
+        path, j = matches[i][1], i
+        while j < len(matches) and matches[j][1] == path:
+            j += 1
+        group = matches[i:j]
+        head = group.pop(0) if group[0][0] == "KEY" else ("", path, None, None, ())
+        rows.append(head)
+        fold = FOLD if len(group) > FOLD + 1 else len(group)
+        rows += group[:fold]
+        if group[fold:]:
+            rows.append(("MORE", path, None, group[fold:], ()))
+        i = j
+    return rows
 
 
 def millions(n, word):
@@ -125,27 +147,56 @@ def diff_rows(d, words=()):
 # --------------------------------------------------------------------------
 
 class HitList(fw.ResultList):
-    """Registry matches: what kind of match, the name or value with the words
-    marked, and the key it is in."""
+    """Registry matches by key: the key's name and where it is, then the
+    values in it that match, with the words marked."""
 
     def __init__(self, master, page):
         super().__init__(master, page)
-        self.row_h = int(54 * page.s)
+        self.row_h, self.opened_at = int(34 * page.s), 0.0
+
+    def spans(self, name):
+        return rs.marks(name, self.terms)
+
+    def open_fold(self):
+        """Swap the chosen MORE row for the values it stands for."""
+        self.items[self.sel:self.sel + 1] = self.items[self.sel][3]
+        self.opened_at = time.monotonic()
+        self.draw()
+
+    def _press(self, e):
+        super()._press(e)
+        m = self.selected()
+        if m and m[0] == "MORE" and not self.drag and self._index_at(e.y) == self.sel:
+            self.open_fold()
+
+    def _double(self, e):
+        if time.monotonic() - self.opened_at > 0.6:   # else its first click opened a fold
+            super()._double(e)
 
     def draw_row(self, i, y, right, sel):
         th, s, f, rh = self.th, self.s, self.fonts, self.row_h
-        m = self.items[i]
+        kind, path, _name, held, _hit = m = self.items[i]
         cy, pad = y + rh / 2, th["row_pad"] * s
-        bx, bw, bh = pad + 4 * s, 40 * s, 18 * s
-        fw.rounded(self, bx, cy - bh / 2, bx + bw, cy + bh / 2, 5 * s, fill="", outline=th["kbd_line"],
-                   width=max(1, s))
-        self.create_text(bx + bw / 2, cy, text=m[0], font=f["kbd"], fill=th["kbd_text"])
-        text_x = bx + bw + 12 * s
-        end = self._hint(right - pad, cy, text_x, "Open in Registry Editor") if sel else right - pad
+        ink, sub = (th["text_sel"], th["sub_sel"]) if sel else (th["text"], th["sub"])
+        head = kind in ("", "KEY")
+        text_x = pad + (6 if head else 28) * s
+        if head and i and th["rule"]:
+            self.create_line(pad, y, right - pad, y, fill=th["rule"])
+        label = "Show them" if kind == "MORE" else "Open in Registry Editor"
+        end = self._hint(right - pad, cy, text_x, label) if sel else right - pad
         room = max(10, end - text_x)
-        self._draw_name(text_x, cy - 8.5 * s, hit_text(m, self.terms), room, th["text_sel"] if sel else th["text"])
-        self.create_text(text_x, cy + 10 * s, anchor="w", text=fw.fit(m[1], f["path"], room), font=f["path"],
-                         fill=th["sub_sel"] if sel else th["sub"])
+        if kind == "MORE":
+            self.create_text(text_x, cy, anchor="w", text=f"{rs.plural(len(held), 'more value')} in this key",
+                             font=f["path"], fill=sub)
+            return
+        if not head:
+            self._draw_name(text_x, cy, hit_text(m, self.terms), room, ink, small=True)
+            return
+        where, _, own = path.rpartition("\\")
+        used = self._draw_name(text_x, cy, own, room * (0.6 if where else 1), ink, marked=kind == "KEY")
+        if where and room - used > 60 * s:
+            self.create_text(text_x + used + 10 * s, cy + s, anchor="w", font=f["path"], fill=sub,
+                             text=fw.fit("in " + where, f["path"], room - used - 10 * s))
 
 
 def draw_camera(c, x, cy, s, colour):
@@ -283,7 +334,7 @@ class SearchHeader(tk.Canvas):
                               selectforeground=th["select_text"])
         self.entry_id = self.create_window(0, 0, window=self.entry, anchor="w")
         self.bind("<Configure>", lambda e: self.draw())
-        binds = [("roots", page.roots_menu), ("index", lambda e: page.toggle_index()),
+        binds = [("roots", page.roots_menu), ("how", page.how_menu), ("index", lambda e: page.toggle_index()),
                  ("field", lambda e: self.entry.focus_set())]
         binds += [(f"m-{mode}", lambda e, m=mode: page.set_mode(m)) for mode, _ in MODES]
         for tag, fn in binds:
@@ -312,28 +363,21 @@ class SearchHeader(tk.Canvas):
         self.coords(self.entry_id, x1, cy)
         self.itemconfigure(self.entry_id, width=max(20, int(x2 - x1)),
                            height=f["entry"].metrics("linespace") + int(4 * s))
-        oy = 90 * s
+        # What to search, where, and how the words are read: on one line when they fit, else on two.
+        oy, ui = 90 * s, f["ui"]
         x = fw.draw_segments(self, P, oy, [(f"m-{m}", label, m == p.mode) for m, label in MODES], th, s, f,
                              tags=("art",)) + 8 * s
-        x = self._roots(x, oy)
-        text = "Use the index"
-        width = 12 * s + 14 * s + 8 * s + f["ui"].measure(text) + 12 * s
-        if w - P - width > x + 8 * s:
-            fw.draw_check(self, w - P - width, oy, text, p.use_index, th, s, f["ui"], tags=("art", "index"))
-
-    def _roots(self, x, cy):
-        p, th, s, f = self.page, self.page.th, self.page.s, self.page.fonts
-        text, tags = "In " + ROOT_CHOICES[p.roots_i][0], ("art", "roots")
-        h = th["toggle_h"] * s
-        end = x + 12 * s + 14 * s + 8 * s + f["ui"].measure(text) + 8 * s + 10 * s + 12 * s
-        fw.rounded(self, x, cy - h / 2, end, cy + h / 2, 10 * s, fill=th["toggle_bg"], outline=th["toggle_line"],
-                   tags=tags)
-        fw.draw_tab_icon(self, "registry", x + 11 * s, cy - 7 * s, 0.9 * s, th["sub"], tags)
-        self.create_text(x + 34 * s, cy, anchor="w", text=text, font=f["ui"], fill=th["sub"], tags=tags)
-        ax = end - 22 * s
-        self.create_line(ax + 2 * s, cy - 1.5 * s, ax + 5 * s, cy + 1.5 * s, ax + 8 * s, cy - 1.5 * s, fill=th["sub"],
-                         width=max(1, 1.5 * s), capstyle="round", joinstyle="round", tags=tags)
-        return end
+        x = fw.draw_chip(self, x, oy, "In " + ROOT_CHOICES[p.roots_i][0], th, s, ui, p.roots_i != 0, "registry",
+                         ("art", "roots")) + 6 * s
+        how, check = dict(fw.CHOICES["how"])[p.how], "Use the index"
+        check_w = 46 * s + ui.measure(check)
+        if x + fw.chip_width(how, th, s, ui) + 12 * s + check_w > w - P:
+            x, oy = P, 130 * s
+        fw.draw_chip(self, x, oy, how, th, s, ui, p.how != "phrase", tags=("art", "how"))
+        fw.draw_check(self, w - P - check_w, oy, check, p.use_index, th, s, ui, tags=("art", "index"))
+        height = int(oy + 28 * s)
+        if int(self.cget("height")) != height:
+            self.configure(height=height)
 
 
 class SnapBar(tk.Canvas):
@@ -439,6 +483,7 @@ class RegistryPage(fw.Page):
         self.logo_small, self.logo_big = app.logo_small, app.logo_big
         th, s = self.th, self.s
         self.view, self.mode, self.roots_i, self.use_index, self.busy = "search", "data", 0, False, False
+        self.how, self.stop, self.again = "phrase", None, False   # stop: set to end the scan under way; again: then search anew
         self.searched, self.diff_data, self.diff_names, self.filter_id = None, None, ("", "", ""), None
         self.query, self.snap_name, self.filter = tk.StringVar(), tk.StringVar(), tk.StringVar()
         self.filter.trace_add("write", lambda *a: self._filter_soon())
@@ -467,7 +512,7 @@ class RegistryPage(fw.Page):
             lst.motion = app.list.motion
         self.menu = tk.Menu(self.root, tearoff=0)
         self.set_view("search")
-        self.list.show_state("start", "Type words, then press Enter.", self.start_body())
+        self.list.show_state("start", START, self.start_body())
         self.ready_status()
 
     # --- what is shown ---
@@ -497,7 +542,7 @@ class RegistryPage(fw.Page):
         {"search": self.header.entry, "snapshots": self.snapbar.entry, "diff": self.diffhead.entry}[self.view].focus_set()
 
     def start_body(self):
-        return f"Any of them, {WHERE[self.mode]}. Case doesn’t matter."
+        return f"Finds them {WHERE[self.mode]}. Case doesn’t matter."
 
     def ready_status(self):
         idx = rs.snap_path(rs.INDEX_NAME)
@@ -514,25 +559,41 @@ class RegistryPage(fw.Page):
     # --- the options ---
     def set_mode(self, mode):
         self.mode = mode
-        self.header.draw()
-        if self.list.state == "start":
-            self.list.show_state("start", "Type words, then press Enter.", self.start_body())
+        self.option_changed()
 
     def set_roots(self, i):
         self.roots_i = i
-        self.header.draw()
+        self.option_changed()
 
-    def roots_menu(self, e):
-        self.menu.delete(0, "end")
-        for i, (label, _) in enumerate(ROOT_CHOICES):
-            self.menu.add_command(label=("✓  " if i == self.roots_i else "     ") + label,
-                                  command=lambda i=i: self.set_roots(i))
-        self.popup(e)
+    def set_how(self, how):
+        self.how = how
+        self.option_changed()
 
     def toggle_index(self):
         self.use_index = not self.use_index
-        self.header.draw()
         self.ready_status()
+        self.option_changed()
+
+    def option_changed(self):
+        """What is listed was found the old way: search again, if there was a search."""
+        self.header.draw()
+        if self.list.state == "start":
+            self.list.show_state("start", START, self.start_body())
+        elif self.asked() != self.searched and self.asked()[0]:
+            self.search()
+
+    def choices(self, e, items, chosen, pick):
+        self.menu.delete(0, "end")
+        for value, label in items:
+            self.menu.add_command(label=("✓  " if value == chosen else "     ") + label,
+                                  command=lambda v=value: pick(v))
+        self.popup(e)
+
+    def roots_menu(self, e):
+        self.choices(e, [(i, label) for i, (label, _) in enumerate(ROOT_CHOICES)], self.roots_i, self.set_roots)
+
+    def how_menu(self, e):
+        self.choices(e, fw.CHOICES["how"], self.how, self.set_how)
 
     def popup(self, e):
         try:
@@ -549,7 +610,8 @@ class RegistryPage(fw.Page):
                 result, err = work(), None
             except Exception as e:
                 result, err = None, e
-                fw._log_error(traceback.format_exc())
+                if not isinstance(e, rs.Stopped):
+                    fw._log_error(traceback.format_exc())
             self.app.post(lambda: self._finish(done, result, err))
 
         threading.Thread(target=go, daemon=True).start()
@@ -561,12 +623,20 @@ class RegistryPage(fw.Page):
 
     # --- searching ---
     def asked(self):
-        return tuple(self.query.get().split()), self.mode, self.roots_i, self.use_index
+        return self.query.get().strip(), self.how, self.mode, self.roots_i, self.use_index
+
+    def stop_scan(self):
+        if self.stop is not None:
+            self.stop.set()
 
     def search(self):
-        terms = list(self.asked()[0])
-        if not terms:
-            self.list.show_state("start", "Type words, then press Enter.", self.start_body())
+        q = wd.read_query(self.query.get(), self.how, exts=False)
+        if not q.terms:
+            self.list.show_state("start", START, self.start_body())
+            return
+        if self.stop is not None:       # a scan is under way for something else: end it, then do this
+            self.again = True
+            self.stop.set()
             return
         if self.busy:
             self.footer.set_status("Wait for this one to finish.", "info")
@@ -575,36 +645,54 @@ class RegistryPage(fw.Page):
         roots = [rs.parse_root(r) for r in ROOT_CHOICES[self.roots_i][1]]
         mode, idx = self.mode, rs.snap_path(rs.INDEX_NAME)
         use_index = self.use_index and os.path.exists(idx) and rs.index_covers(rs._read_snapshot_meta(idx), roots)
+
+        def ready(matches):
+            """In the order to show them, on the working thread."""
+            matches = rs.tidy(rs.leave_out(matches, q.without), q.terms)
+            if q.every and len(q.terms) > 1:
+                matches = [m for m in matches if len(m[4]) == len(q.terms)]
+            return matches, hit_rows(matches)
+
         if use_index:
             self.list.show_state("loading", "Searching the index", "")
             self.footer.set_status("Reading the index")
 
             def work():
-                matches, meta, secs = rs.index_search(idx, terms, roots, mode)
-                return "index", matches, meta, secs
+                matches, meta, secs = rs.index_search(idx, q.terms, roots, mode)
+                return "index", *ready(matches), meta, secs
         else:
+            stop = self.stop = threading.Event()
             self.list.show_state("loading", "Scanning " + ROOT_CHOICES[self.roots_i][0],
-                                 "Every key and value in one pass. About 4 s.")
+                                 "Every key and value in one pass, a few seconds.", "Stop", self.stop_scan)
             self.footer.set_status(f"Scanning on {rs.DEFAULT_JOBS} workers")
 
             def work():
                 problems = rs.check_roots(rs.WinRegistry(), roots)
                 ok = [r for r in roots if r not in {root for root, _ in problems}]
                 if not ok:
-                    return "none", [], None, 0.0
-                matches, stats, secs = rs.live_search(terms, ok, mode, False, rs.DEFAULT_JOBS)
-                return "live", matches, stats, secs
+                    return "none", [], [], None, 0.0
+                matches, stats, secs = rs.live_search(q.terms, ok, mode, False, rs.DEFAULT_JOBS, stop=stop)
+                return "live", *ready(matches), stats, secs
 
         self.header.draw()
-        self.run_job(work, lambda r, err: self.searched_done(terms, r, err))
+        self.run_job(work, lambda r, err: self.searched_done(q, r, err))
 
-    def searched_done(self, terms, r, err):
+    def searched_done(self, q, r, err):
+        self.stop = None
+        if self.again:
+            self.again = False
+            self.search()
+            return
         if err is not None:
+            self.searched = None        # Enter tries again
+            if isinstance(err, rs.Stopped):
+                self.list.show_state("start", "Stopped.", "Press Enter to search again.")
+                self.ready_status()
+                return
             self.list.show_state("error", "The search stopped with an error.", str(err))
             self.footer.set_status("Search stopped", "warn")
             return
-        how, matches, info, secs = r
-        matches.sort(key=lambda m: (m[1].lower(), m[0], (m[2] or "").lower()))
+        how, matches, rows, info, secs = r
         if how == "live":
             took = f"Searched {millions(info.keys, 'key')} in {secs:.1f} s"
         elif how == "index":
@@ -612,16 +700,25 @@ class RegistryPage(fw.Page):
         else:
             took = "Nothing to search there"
         if not matches:
-            hint = "Try fewer letters, or look in names and data too." if self.mode != "data" else \
-                "Try fewer letters, or add a key to look in."
-            self.list.show_state("nothing", f"No echo for “{' '.join(terms)}”.", hint)
+            self.list.show_state("nothing", f"No echo for “{self.searched[0]}”.", *self.nothing_hint(q))
             self.footer.set_status(took)
             return
-        self.list.set_items(matches[:SHOW_MAX], terms)
-        text = f"{rs.plural(len(matches), 'match', 'matches')} · {secs:.1f} s"
-        if len(matches) > SHOW_MAX:
-            text += f" · first {SHOW_MAX} shown"
-        self.footer.set_status(text, "ok")
+        self.list.set_items(rows, q.terms)
+        text = rs.plural(len(matches), "match", "matches")
+        if len(q.terms) > 1 and not q.every:
+            text += ": " + ", ".join(f"{t} {n:,}" for t, n in rs.per_term(matches, q.terms).items())
+        self.footer.set_status(f"{text} · {secs:.1f} s", "ok")
+
+    def nothing_hint(self, q):
+        """What to try when nothing matched, and the button that does it."""
+        if self.how != "any" and (len(q.terms) > 1 or " " in q.terms[0]):
+            return "Not together, that is. Any one of the words?", "Match any word", lambda: self.set_how("any")
+        if self.mode != "data":
+            return f"You are looking {WHERE[self.mode]} only.", "Look in names and data", lambda: self.set_mode("data")
+        if self.roots_i != len(ROOT_CHOICES) - 1:
+            return "Try fewer letters, or look in more of the registry.", "Look in HKU too", \
+                lambda: self.set_roots(len(ROOT_CHOICES) - 1)
+        return "Try fewer letters, or check the spelling.", None, None
 
     # --- snapshots ---
     def load_snaps(self, select=None):
@@ -751,6 +848,8 @@ class RegistryPage(fw.Page):
         self.filter_id = self.root.after(150, self.apply_filter)
 
     def apply_filter(self):
+        if self.filter_id:
+            self.root.after_cancel(self.filter_id)
         self.filter_id = None
         if self.diff_data is None:
             return
@@ -779,6 +878,9 @@ class RegistryPage(fw.Page):
         else:
             m = self.list.selected()
             if not m:
+                return
+            if m[0] == "MORE":
+                self.list.open_fold()
                 return
             path = m[1]
         try:
@@ -811,7 +913,7 @@ class RegistryPage(fw.Page):
             m = self.list.selected()
             self.menu.add_command(label="Open in Registry Editor", accelerator="Enter", command=self.open_selected)
             self.menu.add_command(label="Copy key path", accelerator="Ctrl+Shift+C", command=self.copy_path)
-            if m and m[3]:
+            if m and m[0] in ("NAME", "DATA") and m[3]:
                 self.menu.add_command(label="Copy value", command=lambda: self.copy_path(m[3]))
         elif self.view == "snapshots":
             item = self.snaps.selected()
@@ -826,7 +928,8 @@ class RegistryPage(fw.Page):
     # --- keys ---
     def key(self, name):
         lst = {"search": self.list, "snapshots": self.snaps, "diff": self.diff}[self.view]
-        steps = {"down": 1, "up": -1, "pgdn": 8, "pgup": -8}
+        steps = {"down": 1, "up": -1, "pgdn": lst.page(), "pgup": -lst.page(), "top": -len(lst.items),
+                 "bottom": len(lst.items)}
         if name in steps:
             lst.step(steps[name])
         elif name == "copy":
@@ -842,6 +945,8 @@ class RegistryPage(fw.Page):
         elif name == "escape":
             if self.view == "diff":
                 self.set_view("snapshots")
+            elif self.view == "search" and self.stop is not None:
+                self.stop_scan()
             elif self.view == "search" and self.query.get():
                 self.query.set("")
             elif self.view == "snapshots" and self.snap_name.get():
@@ -850,6 +955,7 @@ class RegistryPage(fw.Page):
                 self.app.ask_close()
 
     def close(self):
+        self.stop_scan()
         for lst in (self.list, self.snaps, self.diff):
             lst.stop_anim()
         if self.filter_id:

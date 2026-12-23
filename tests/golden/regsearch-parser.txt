@@ -26,6 +26,8 @@ command search
   {"choices": null, "default": "False", "dest": "index", "flags": ["--index"], "hidden": false, "kind": "_StoreTrueAction", "metavar": null, "nargs": 0, "required": false, "type": null}
   {"choices": null, "default": "False", "dest": "live", "flags": ["--live"], "hidden": true, "kind": "_StoreTrueAction", "metavar": null, "nargs": 0, "required": false, "type": null}
   {"choices": null, "default": null, "dest": "jobs", "flags": ["--jobs"], "hidden": false, "kind": "_StoreAction", "metavar": "N", "nargs": null, "required": false, "type": "worker_count"}
+  {"choices": null, "default": "[]", "dest": "without", "flags": ["--not"], "hidden": false, "kind": "_AppendAction", "metavar": "WORD", "nargs": null, "required": false, "type": null}
+  {"choices": ["best", "path"], "default": "'best'", "dest": "sort", "flags": ["--sort"], "hidden": false, "kind": "_StoreAction", "metavar": null, "nargs": null, "required": false, "type": null}
   {"choices": null, "default": "500", "dest": "limit", "flags": ["--limit"], "hidden": false, "kind": "_StoreAction", "metavar": "N", "nargs": null, "required": false, "type": "int"}
 command snap
   {"choices": null, "default": "'==SUPPRESS=='", "dest": "help", "flags": ["-h", "--help"], "hidden": false, "kind": "_HelpAction", "metavar": null, "nargs": 0, "required": false, "type": null}

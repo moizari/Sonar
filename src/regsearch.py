@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import datetime as _dt
+import functools
 import hashlib
 import json
 import os
@@ -21,6 +22,8 @@ import sqlite3
 import sys
 import threading
 import time
+
+import words as wd
 
 try:
     import winreg as _wr
@@ -181,13 +184,22 @@ class Matcher:
         if not terms:
             raise ValueError("give at least one search term")
         self.terms = list(dict.fromkeys(terms))
-        self._low = [(t, t.lower()) for t in self.terms]
+        # A term with a space in it is a phrase: see words.py for what the space may match.
+        self._low = [(t, t.lower(), phrase(t)) for t in self.terms]
 
     def hits(self, s):
         if not s:
             return ()
         ls = s.lower()
-        return tuple(t for t, lt in self._low if lt in ls)
+        return tuple(t for t, lt, rx in self._low if (rx.search(ls) if rx else lt in ls))
+
+
+def phrase(term):
+    """The pattern for a term with spaces in it, or None for a plain one."""
+    parts = term.lower().split()
+    if len(parts) < 2 or getattr(term, "exact", False):
+        return None
+    return re.compile(wd.GAP.join(re.escape(p) for p in parts))
 
 
 def data_text(data, typ, binary=False):
@@ -260,13 +272,17 @@ class PathResolver:
         return path
 
 
+def marks(text, terms):
+    """Where the terms are in some registry text. * and \\ are plain characters here."""
+    return wd.match_spans(text, [wd.Exact(t) if "*" in t or "?" in t else t for t in terms], paths=False)
+
+
 def snippet(text, terms, width=150):
     """A one-line piece of `text` around the first hit."""
     flat = text.replace("\r", " ").replace("\n", " | ").replace("\0", " ")
     if len(flat) <= width:
         return flat
-    low = flat.lower()
-    pos = min((low.find(t.lower()) for t in terms if t.lower() in low), default=0)
+    pos = min((a for a, _ in marks(flat, terms)), default=0)
     start = max(0, pos - width // 3)
     piece = flat[start:start + width]
     return ("..." if start else "") + piece + ("..." if start + width < len(flat) else "")
@@ -493,8 +509,12 @@ def _proc_work(n, spec, q, pending, idle, lock, out_q, want_values):
     out_q.put((counts, sink.out if kind == "search" else None))
 
 
-def walk_registry_procs(roots, spec, jobs=8, want_values=True):
-    """Walk the real registry on `jobs` worker processes.
+class Stopped(Exception):
+    """The scan was told to stop."""
+
+
+def walk_registry_procs(roots, spec, jobs=8, want_values=True, stop=None):
+    """Walk the real registry on `jobs` worker processes, until stop is set.
     Returns (list of per-process results, Stats)."""
     if jobs < 1:
         raise ValueError("need at least one worker process")  # with none, the walk would wait forever
@@ -519,6 +539,12 @@ def walk_registry_procs(roots, spec, jobs=8, want_values=True):
     joiner.start()
     while joiner.is_alive():
         joiner.join(0.05)
+        if stop is not None and stop.is_set():
+            for p in procs:
+                p.terminate()
+            for p in procs:
+                p.join()
+            raise Stopped
         if joiner.is_alive() and any(p.exitcode is not None for p in procs):
             errors = []
             try:
@@ -582,14 +608,15 @@ class SearchSink:
                         out.append(("DATA", path, name, text, hit))
 
 
-def live_search(terms, roots, mode="data", binary=False, jobs=8, api=None):
-    """Scan now. With api=None the real registry is walked on `jobs` processes;
-    with a FakeRegistry it is walked on threads in this process."""
+def live_search(terms, roots, mode="data", binary=False, jobs=8, api=None, stop=None):
+    """Scan now. With api=None the real registry is walked on `jobs` processes,
+    until stop (a threading.Event) is set, which ends it with Stopped; with a
+    FakeRegistry it is walked on threads in this process."""
     matcher = Matcher(terms)
     t0 = time.perf_counter()
     want_values = mode != "keys"
     if api is None:
-        results, stats = walk_registry_procs(roots, ("search", matcher.terms, mode, binary), jobs, want_values)
+        results, stats = walk_registry_procs(roots, ("search", matcher.terms, mode, binary), jobs, want_values, stop)
         matches = [m for r in results for m in r]
     else:
         sinks, stats = walk_registry(api, roots, lambda: SearchSink(matcher, mode, binary),
@@ -609,8 +636,8 @@ def index_search(db_path, terms, roots, mode="data"):
             # SQLite LIKE is case-insensitive for ASCII, and runs in C.
             def cond(col):
                 return "(" + " OR ".join(f"{col} LIKE ? ESCAPE '\\'" for _ in matcher.terms) + ")"
-            params = ["%" + t.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
-                      for t in matcher.terms]
+            params = ["%" + "%".join(p.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+                                     for p in (t.split() if phrase(t) else [t])) + "%" for t in matcher.terms]
         else:
             con.create_function("hit", 1, lambda s: 1 if matcher.hits(s) else 0, deterministic=True)
 
@@ -649,8 +676,113 @@ def index_covers(meta, roots):
     return all(any(under(root_path(*r), h) for h in have) for r in roots)
 
 
+# Lists Windows keeps for itself, where a name turns up again and again.
+CLUTTER = re.compile(
+    r"\\(?:installer\\(?:userdata|folders|components|features)|appmodel|packagerepository|muicache|bagmru|bags"
+    r"|recentdocs|featureusage|tileproperties|userassist|appcompatflags|applicationassociationtoasts|tracing|sidebyside"
+    r"|component based servicing|notifications\\data)(?:\\|$)", re.IGNORECASE)
+CONTROL_SET = re.compile(r"HKLM\\SYSTEM\\ControlSet\d+(?=\\|$)", re.IGNORECASE)
+KIND_ORDER = {"KEY": 0, "NAME": 1, "DATA": 2}
+
+
+@functools.lru_cache(maxsize=1)
+def own_sid():
+    """This account's ID, the name of its hive under HKU ("" when Windows won't say)."""
+    import ctypes
+    import ctypes.wintypes as wt
+    try:
+        advapi, kernel = ctypes.WinDLL("advapi32"), ctypes.WinDLL("kernel32")
+        kernel.GetCurrentProcess.restype = wt.HANDLE
+        advapi.OpenProcessToken.argtypes = [wt.HANDLE, wt.DWORD, ctypes.POINTER(wt.HANDLE)]
+        advapi.GetTokenInformation.argtypes = [wt.HANDLE, ctypes.c_int, ctypes.c_void_p, wt.DWORD,
+                                               ctypes.POINTER(wt.DWORD)]
+        advapi.ConvertSidToStringSidW.argtypes = [ctypes.c_void_p, ctypes.POINTER(wt.LPWSTR)]
+        kernel.CloseHandle.argtypes, kernel.LocalFree.argtypes = [wt.HANDLE], [ctypes.c_void_p]
+        token, buf, n, text = wt.HANDLE(), ctypes.create_string_buffer(256), wt.DWORD(), wt.LPWSTR()
+        if not advapi.OpenProcessToken(kernel.GetCurrentProcess(), 8, ctypes.byref(token)):   # TOKEN_QUERY
+            return ""
+        try:
+            if not advapi.GetTokenInformation(token, 1, buf, len(buf), ctypes.byref(n)) or \
+                    not advapi.ConvertSidToStringSidW(ctypes.c_void_p.from_buffer(buf).value, ctypes.byref(text)):
+                return ""
+        finally:
+            kernel.CloseHandle(token)
+        sid = text.value
+        kernel.LocalFree(text)
+        return sid
+    except (AttributeError, OSError):
+        return ""
+
+
+def usual_path(path):
+    """The name a key usually goes by, when path is another way to it: HKCU
+    is also under HKU by account, and CurrentControlSet is one of the
+    numbered sets."""
+    hive, _, rest = path.partition("\\")
+    owner, _, rest = rest.partition("\\")
+    if hive.upper() == "HKU" and own_sid():
+        for name, usual in ((own_sid(), "HKCU"), (own_sid() + "_Classes", "HKCU\\Software\\Classes")):
+            if owner.lower() == name.lower():
+                return usual + ("\\" + rest if rest else "")
+    m = CONTROL_SET.match(path)
+    return "HKLM\\SYSTEM\\CurrentControlSet" + path[m.end():] if m else path
+
+
+def tidy(matches, terms, sort="best"):
+    """Matches ready to show. A value whose name and data both match is one
+    match, a key reached two ways is listed once, and matches in one key stay
+    together, the key itself first. sort "best" puts the keys with the best
+    match first (the very name, then its start, then part of it), "path"
+    lists them alphabetically."""
+    merged = {}
+    for m in matches:
+        kind, path, name, text, hit = m
+        spot = (path.lower(), None if kind == "KEY" else (name or "").lower())
+        old = merged.get(spot)
+        if old:
+            both = tuple(t for t in terms if t in old[4] or t in hit)
+            merged[spot] = ("NAME" if "NAME" in (kind, old[0]) else kind, path, name,
+                            text if kind == "DATA" else old[3], both)
+        else:
+            merged[spot] = m
+    for path, name in [s for s in merged if s[0].startswith(("hku\\", "hklm\\system\\controlset"))]:
+        usual = usual_path(path).lower()
+        if usual != path and (usual, name) in merged:
+            del merged[path, name]
+    groups = {}
+
+    def rank(m):
+        kind, path, name, text, hit = m
+        where = path.rpartition("\\")[2] if kind == "KEY" else name if kind == "NAME" else text
+        low = where.lower()
+        known = [c for c in map(wd.compiled, hit) if c.folder is None and not c.wild]
+        fits = [wd.fit_of(where, low, c) for c in known]
+        fit = sum(fits) / len(fits) if fits else wd.WORD
+        if kind != "DATA":
+            fit += wd.spare(where, max(map(len, hit)))
+        return fit + {"KEY": 0, "NAME": 15, "DATA": 40}[kind] - 1000 * (len(hit) - 1)
+
+    for m in merged.values():
+        groups.setdefault(m[1].lower(), []).append((rank(m), m) if sort == "best" else (0, m))
+    out = []
+    for path, group in groups.items():
+        best = min(r for r, _ in group) + (200 if sort == "best" and CLUTTER.search(path) else 0)
+        group.sort(key=lambda rm: (KIND_ORDER[rm[1][0]], rm[0], (rm[1][2] or "").lower()))
+        out.append((best, path.count("\\") if sort == "best" else 0, path.replace("\\", "\0"), [m for _, m in group]))
+    out.sort(key=lambda g: g[:3])
+    return [m for g in out for m in g[3]]
+
+
+def leave_out(matches, words):
+    """The matches that hold none of these words, in the key's path, the
+    value's name or what it holds."""
+    if not words:
+        return matches
+    m = Matcher(words)
+    return [x for x in matches if not (m.hits(x[1]) or m.hits(x[2]) or m.hits(x[3]))]
+
+
 def print_matches(matches, terms, limit):
-    matches = sorted(matches, key=lambda m: (m[1].lower(), m[0], (m[2] or "").lower()))
     for kind, path, name, text, hit in matches[:limit]:
         tag = "[" + ", ".join(hit) + "]" if len(terms) > 1 else ""
         if kind == "KEY":
@@ -1271,6 +1403,10 @@ def build_parser():
     s.add_argument("--live", action="store_true", help=argparse.SUPPRESS)  # still accepted; live is the default
     s.add_argument("--jobs", type=worker_count, default=jobs, metavar="N",
                    help=f"worker processes (default {jobs})")
+    s.add_argument("--not", dest="without", action="append", default=[], metavar="WORD",
+                   help="leave out matches that also hold this; repeat for more")
+    s.add_argument("--sort", choices=("best", "path"), default="best",
+                   help="keys with the best match first (the default), or in order of path")
     s.add_argument("--limit", type=int, default=500, metavar="N", help="most matches to show (default 500, 0 for all)")
 
     for name, helptext in (("snap", "save a snapshot of the registry and the usual install folders"),
@@ -1359,6 +1495,7 @@ def cmd_search(args):
         use_index = False
     if use_index:
         matches, meta, secs = index_search(idx, args.terms, roots, mode)
+        matches = tidy(leave_out(matches, args.without), args.terms, args.sort)
         print_matches(matches, args.terms, limit)
         note(f"Searched the index from {meta['created_text']} ({age_text(meta['created'])} old) in {secs:.2f} s. "
              "Leave out --index for a live scan, or run `regsearch index` to refresh it.")
@@ -1372,6 +1509,7 @@ def cmd_search(args):
             return 2
         note(f"Searching {', '.join(root_path(*r) for r in roots)} ({MODE_WORDS[mode]})...")
         matches, stats, secs = live_search(args.terms, roots, mode, args.binary, args.jobs)
+        matches = tidy(leave_out(matches, args.without), args.terms, args.sort)
         print_matches(matches, args.terms, limit)
         skipped = f" {plural(stats.skipped, 'key')} skipped (no access)." if stats.skipped else ""
         note(f"Searched {plural(stats.keys, 'key')} and {plural(stats.values, 'value')} in {secs:.1f} s.{skipped}")

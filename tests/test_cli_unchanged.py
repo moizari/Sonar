@@ -151,8 +151,9 @@ DIFF = {
 
 class RegsearchOutputTests(Golden):
     def test_matches(self):
-        self.check("regsearch-matches.txt", run(rs.print_matches, MATCHES, ["spandrel", "model"], 500)
-                   + run(rs.print_matches, MATCHES, ["spandrel"], 2))
+        found = rs.tidy(MATCHES, ["spandrel", "model"])
+        self.check("regsearch-matches.txt", run(rs.print_matches, found, ["spandrel", "model"], 500)
+                   + run(rs.print_matches, found, ["spandrel"], 2))
 
     def test_diff(self):
         self.check("regsearch-diff.txt", run(rs.print_diff, DIFF) + run(rs.print_diff, DIFF, 2)

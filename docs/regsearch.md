@@ -9,14 +9,21 @@ regsearch never writes to the registry. Every key is opened with query and enume
 | What | Command |
 |---|---|
 | Key names, value names and value data, for any of several terms, in one pass | `regsearch spandrel esrgan einops` |
+| Words next to each other, as one phrase | `regsearch "visual studio"` |
+| Leave a word out | `regsearch notepad --not muicache` |
 | Key names only (fastest) | `regsearch --keys-only spandrel` |
 | Key and value names, not data | `regsearch --names spandrel` |
 | Only part of the registry (repeat for more) | `regsearch --root HKCU\Software\Python python` |
 | Also look inside binary data (paths in MRU lists and so on) | `regsearch --binary esrgan` |
 | Search the saved index instead (instant, but only as fresh as the index) | `regsearch --index spandrel` |
 | Show every match, not just the first 500 | `regsearch --limit 0 python` |
+| In order of path instead of best match first | `regsearch --sort path python` |
 
 Matching ignores case and finds the term anywhere in a name or value. The default scope is `HKCU` and `HKLM\SOFTWARE` (which includes `WOW6432Node`). Keys you have no permission to read are skipped and counted, never an error. A `--root` key that doesn't exist is named and left out. The exit code is 0 when something matched and 1 when nothing did, like `findstr`.
+
+Keys with the best match come first, whichever hive they are in: a key of that very name, then names starting with it, then parts of names, then data. Letters that only meet by accident (`epic` in `CapturePicker`) and lists Windows keeps for itself (`MuiCache`, `Installer\UserData` and the like) go to the end. Matches in one key stay together, the key itself first. A value whose name and data both match is listed once, and so is a key reached two ways: your account under `HKU` is `HKCU`, and `ControlSet001` is `CurrentControlSet`.
+
+A phrase also matches `_`, `-`, `.` or nothing in place of its space, so `"visual studio"` finds `VisualStudio`.
 
 Matches go to stdout, one per line, and progress and the summary go to stderr, so `regsearch python > hits.txt` saves only the matches. When you search for more than one term, each line ends with the terms it matched, such as `[spandrel, esrgan]`.
 
@@ -51,10 +58,10 @@ Snapshots live in `%LOCALAPPDATA%\Sonar`. A full one is about 145 MB, so delete 
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="registry-dark.png">
-  <img src="registry.png" alt="The Sonar window's Registry tab searching for notepad">
+  <img src="registry.png" alt="The Sonar window's Registry tab searching for docker desktop">
 </picture>
 
-The Sonar window's **Registry** tab does the same two jobs. **Search** takes words, then Enter, and lists every key, value name and value data that holds any of them, with the words marked. The choices under the box pick names and data, names only or key names only, and which part of the registry to read: HKCU and HKLM\SOFTWARE as the command does, or HKCU, HKLM, or those two and HKU. **Use the index** searches the saved index instead, like `--index`. Enter or a double-click on a result opens Registry Editor at that key, and Ctrl+Shift+C copies its path.
+The Sonar window's **Registry** tab does the same two jobs. **Search** takes what you type as one phrase, then Enter, and lists every key that matches with its values under it, best match first, with the words marked. A key with many matching values shows the first few, and a row under them opens the rest. **As one phrase** can be changed to every word or any word (with any word, the line at the bottom counts each one), quotes make it exact, and `-word` leaves a word out. The choices under the box pick names and data, names only or key names only, and which part of the registry to read: HKCU and HKLM\SOFTWARE as the command does, or HKCU, HKLM, or those two and HKU. **Use the index** searches the saved index instead, like `--index`. Changing a choice searches again. **Stop**, or Esc, ends a scan under way. Enter or a double-click on a result opens Registry Editor at that key, and Ctrl+Shift+C copies its path.
 
 Registry Editor opens at the key it showed last, so the tab first sets that key (the `LastKey` value under `HKCU\Software\Microsoft\Windows\CurrentVersion\Applets\Regedit`) and then starts it. That is the only registry write in the tab. Searching and snapshots never write.
 
