@@ -109,7 +109,7 @@ class SearchTests(RegistryTabCase):
         p.list.action()
         self.wait(app, lambda: not p.busy and p.list.state == "results")
         self.search(app, p, "zzzz")
-        self.assertEqual(p.list.action_label, "Look in HKU too")
+        self.assertEqual(p.list.action_label, "Look everywhere")
         p.list.action()
         self.wait(app, lambda: not p.busy)
         self.assertIsNone(p.list.action_label)
@@ -336,6 +336,10 @@ class SnapshotTests(RegistryTabCase):
         p.take()
         self.wait(app, lambda: not p.busy)
         self.assertEqual([r["name"] for r in p.snaps.items], ["mine"])
+        p.snap_name.set("files-c")     # filesearch keeps its index of C: under this name
+        with mock.patch.object(p, "run_job") as job:
+            p.take()
+            job.assert_not_called()
         p.snap_name.set("bad/name")
         p.take()
         self.assertFalse(p.busy)

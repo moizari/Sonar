@@ -24,6 +24,7 @@ SRC = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 
 sys.path.insert(0, SRC)
 import cleanroom as cr  # noqa: E402
 import filesearch as fs  # noqa: E402
+import looks  # noqa: E402
 import words as wd  # noqa: E402
 
 ROOT = 0x0005000000000005
@@ -93,6 +94,9 @@ class IndexCase(unittest.TestCase):
         files = list(fs.parse_layout(layout_buffer(TREE)))
         self.count, self.links = fs.build_index_file(self.db, "C:", files, 42, 500, ROOT)
         self.con = fs.open_index("C:", self.db)
+        patch = mock.patch.object(looks, "PATH", os.path.join(self.tmp, "window.json"))   # not the user's own colours
+        patch.start()
+        self.addCleanup(patch.stop)
 
     def tearDown(self):
         self.con.close()
@@ -336,7 +340,7 @@ class CommandLineSearchTests(IndexCase):
         rc, out, err = self.main_split(["readme", "--no-update"])
         self.assertEqual(out, "C:\\Users\\alex\\Tools\\readme.TXT\n")
         self.assertIn("may be missing", err)
-        self.assertIn("filesearch build", err)
+        self.assertIn("filesearch catch-up", err)
 
     def test_a_drive_that_is_not_there_is_named_before_any_prompt(self):
         free = free_drive_letter()
@@ -364,12 +368,14 @@ class CommandLineSearchTests(IndexCase):
         with open(log, "w", encoding="utf-8") as f:
             f.write(time.strftime("%Y-%m-%d %H:%M", time.localtime(t)) + "  C:  12 changes in 0.20 s  peak 30.1 MB\n")
         with mock.patch.object(fs, "CATCH_UP_LOG", log), \
-                mock.patch.object(fs, "keep_current_is_on", return_value=True), \
+                mock.patch.object(fs, "keep_current_every", return_value=30), \
                 mock.patch.object(fs, "shell_installed", return_value=[]), \
                 mock.patch.object(fs, "shortcut_installed", return_value=False):
             rc, out, _ = self.main_split(["info"])
         self.assertEqual(rc, 0)
         self.assertNotIn("C::", out)
+        self.assertIn("on, every 30 minutes", out)   # a task made by an older version says its own interval...
+        self.assertIn("makes it every 5", out)       # ...and how to get the shorter one
         self.assertIn(f"Last run {fs.when_text(t)}, 12 changes in 0.20 s.", out)
         self.assertNotIn("peak", out)
 
@@ -691,6 +697,82 @@ def _delete_tree(root, path):
         pass
 
 
+class KeepCurrentTests(unittest.TestCase):
+    """The scheduled task, with schtasks stubbed out."""
+
+    def every(self, rc, out=""):
+        with mock.patch.object(fs.subprocess, "run", return_value=mock.Mock(returncode=rc, stdout=out, stderr="")):
+            return fs.keep_current_every()
+
+    def test_how_often_it_runs_is_read_from_the_task(self):
+        self.assertIsNone(self.every(1))
+        for written, minutes in (("PT30M", 30), ("PT5M", 5), ("PT1H", 60), ("PT1H30M", 90)):
+            self.assertEqual(self.every(0, f"<Repetition><Interval>{written}</Interval></Repetition>"), minutes)
+
+    def test_it_is_made_to_run_every_5_minutes(self):
+        with mock.patch.object(fs.subprocess, "run",
+                               return_value=mock.Mock(returncode=0, stdout="", stderr="")) as run:
+            self.assertEqual(fs.keep_current("on")[0], 0)
+        cmd = run.call_args[0][0]
+        self.assertEqual(cmd[cmd.index("/MO") + 1], "5")
+        self.assertIn("catch-up", cmd[cmd.index("/TR") + 1])
+
+
+class CommandLineTests(unittest.TestCase):
+    """What a command says and the exit code it gives, with the index stubbed out."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        p = mock.patch.object(fs, "CATCH_UP_LOG", os.path.join(self.tmp, "log.txt"))
+        p.start()
+        self.addCleanup(p.stop)
+
+    def run_it(self, *argv):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            rc = fs.main(list(argv))
+        return rc, out.getvalue() + err.getvalue()
+
+    def test_an_empty_word_does_not_list_the_whole_drive(self):
+        with mock.patch.object(fs, "run_search") as search:
+            for word in ("", "  "):
+                rc, said = self.run_it(word)
+                self.assertEqual(rc, 2)
+                self.assertIn("Type part of a name", said)
+            search.assert_not_called()
+
+    def test_an_empty_word_is_dropped_beside_a_real_one(self):
+        with mock.patch.object(fs, "run_search", return_value=None) as search:
+            self.run_it("", "notepad")
+            self.assertEqual(search.call_args[0][1], ["notepad"])
+
+    def test_catch_up_says_what_it_did(self):
+        with mock.patch.object(fs, "open_index"), \
+                mock.patch.object(fs, "catch_up", return_value="12 changes in 0.20 s"):
+            self.assertEqual(self.run_it("catch-up"), (0, "C: is up to date: 12 changes in 0.20 s.\n"))
+
+    def test_catch_up_that_failed_says_why(self):
+        with mock.patch.object(fs, "open_index"), mock.patch.object(fs, "catch_up", side_effect=OSError("disk gone")):
+            rc, said = self.run_it("catch-up")
+        self.assertEqual(rc, 1)
+        self.assertIn("disk gone", said)
+
+    def test_catch_up_without_an_index_says_so(self):
+        with mock.patch.object(fs, "open_index", return_value=None):
+            rc, said = self.run_it("catch-up")
+        self.assertEqual(rc, 1)
+        self.assertIn(fs.no_index_text("C:"), said)
+
+    def test_catch_up_runs_with_no_console(self):
+        """The scheduled task runs it under pythonw, where there is no stdout."""
+        with mock.patch.object(fs, "open_index", return_value=None), \
+                mock.patch.object(sys, "stdout", None), mock.patch.object(sys, "stderr", None):
+            self.assertEqual(fs.main(["catch-up"]), 1)
+        with open(fs.CATCH_UP_LOG, encoding="utf-8") as f:
+            self.assertIn("no index", f.read())
+
+
 class ShellVerbTests(unittest.TestCase):
     """Writes only under HKCU\\Software\\sonar-selftest, and removes it."""
 
@@ -884,30 +966,69 @@ class WindowTests(IndexCase):
             root.destroy()
             raise
 
-    def test_a_gap_in_the_index_shows_a_banner_with_a_rebuild_button(self):
+    def gap_window(self, fill):
+        """A window on an index with a gap. fill() stands in for the catch-up program."""
         import tkinter as tk
-        fs.update = lambda con, drive: {"gap": {"from": 1796500000.0, "to": 1796503600.0},
-                                        "updated": 0, "removed": 0, "seconds": 0}
+        gap = {"from": 1796500000.0, "to": 1796503600.0}
+        self.con.executemany("INSERT INTO meta VALUES (?,?)", [("gap_from", gap["from"]), ("gap_to", gap["to"])])
+        fs.update = lambda con, drive: {"gap": fs.index_gap(fs.read_meta(con)), "updated": 0, "removed": 0, "seconds": 0}
+        start = mock.patch.object(fs, "start_catch_up",
+                                  side_effect=lambda drive: mock.Mock(wait=lambda: fill()))
+        self.started = start.start()
+        self.addCleanup(start.stop)
         root = tk.Tk()
         root.withdraw()
-        try:
-            app = self.fw.App(root, "C:\\", "C:")
-            app.start()
-            deadline = time.time() + 10
-            while not app.ready and time.time() < deadline:
-                root.update()
-                time.sleep(0.01)
-            self.assertTrue(app.banner.shown)
-            self.assertIn("may be missing", app.banner.text)
-            self.assertEqual(app.banner.action_label, "Rebuild index")
-            with mock.patch.object(self.fw, "_build_then_start") as build:
-                app.banner.action()
-            build.assert_called_once()
-            self.assertIsNone(app.searcher)   # its connection is closed, so the new index can replace the file
-            app.close()
-        except Exception:
-            root.destroy()
-            raise
+        app = self.fw.App(root, "C:\\", "C:")
+        self.addCleanup(lambda: app.closed or app.close())
+        app.start()
+        self.pump(app, lambda: app.ready)
+        return app
+
+    def pump(self, app, until):
+        deadline = time.time() + 10
+        while not until() and time.time() < deadline:
+            app.root.update()
+            time.sleep(0.01)
+        self.assertTrue(until(), "timed out")
+
+    def test_a_gap_is_filled_while_you_search(self):
+        import threading
+        go = threading.Event()
+
+        def fill():
+            go.wait(10)
+            con = fs.open_index("C:", self.db)
+            con.execute("INSERT INTO e VALUES (300, 102, 'readme two.txt', 0)")
+            con.execute("DELETE FROM meta WHERE k IN ('gap_from', 'gap_to')")
+            con.close()
+
+        self.addCleanup(go.set)
+        app = self.gap_window(fill)
+        self.assertTrue(app.banner.shown)
+        self.assertIn("may be missing", app.banner.text)
+        self.assertIsNone(app.banner.action_label)      # nothing to press: it is being seen to
+        self.assertIsNone(app.banner.button_box)
+        app.query.set("readme")
+        self.pump(app, lambda: len(app.list.items) == 1)   # search works meanwhile
+        self.assertEqual(self.started.call_count, 1)       # and the results' own note starts no second one
+        go.set()
+        self.pump(app, lambda: len(app.list.items) == 2)   # what was missing appears by itself
+        self.assertFalse(app.banner.shown)
+        self.assertEqual(self.started.call_count, 1)
+
+    def test_a_gap_that_could_not_be_filled_offers_a_rebuild(self):
+        app = self.gap_window(lambda: 0)
+        self.pump(app, lambda: app.banner.action_label)
+        self.assertTrue(app.banner.shown)
+        self.assertIn("may be missing", app.banner.text)
+        self.assertEqual(app.banner.action_label, "Rebuild index")
+        app.query.set("readme")
+        self.pump(app, lambda: app.list.items)
+        self.assertEqual(self.started.call_count, 1)    # it is not tried over and over
+        with mock.patch.object(self.fw, "_build_then_start") as build:
+            app.banner.action()
+        build.assert_called_once()
+        self.assertIsNone(app.searcher)   # its connection is closed, so the new index can replace the file
 
     def test_a_real_click_on_rebuild_starts_it(self):
         # Pressing redraws the button, which deletes the shape under the mouse.
@@ -1048,7 +1169,7 @@ class WindowTests(IndexCase):
 
     def test_the_theme_follows_windows_light_or_dark(self):
         import tkinter as tk
-        for dark, name in ((True, "Sounding"), (False, "Buoy")):
+        for dark, name in ((True, "Squid ink"), (False, "Lagoon")):
             with self.subTest(dark=dark), mock.patch.object(self.fw, "windows_dark_mode", return_value=dark):
                 root = tk.Tk()
                 root.withdraw()
@@ -1083,6 +1204,7 @@ class WindowTests(IndexCase):
         # Tk never lays out a hidden window, so draw() alone would draw nothing here: paint() takes the size.
         import tkinter as tk
         states = [("loading", "Catching up on changes since 19:23", "", None),
+                  ("building", "Building the index of C:", "Search is back when it's done.", None),
                   ("start", "Type any part of a name.", "Wildcards work too", None),
                   ("nothing", "No echo for “x”.", "Fewer letters, or the whole drive?", "Search all of C:"),
                   ("error", "Could not search in C:\\gone: not found.", "", None)]
@@ -1128,7 +1250,7 @@ class WindowTests(IndexCase):
     def test_the_waves_fade_out_at_both_ends(self):
         # A decorative line never stops dead: each swell starts and ends in the panel's own colour.
         import tkinter as tk
-        th = self.fw.THEMES["light"]
+        th = looks.SETS["light"]["lagoon"]
 
         def gap(a, b):
             return max(abs(int(a[i:i + 2], 16) - int(b[i:i + 2], 16)) for i in (1, 3, 5))

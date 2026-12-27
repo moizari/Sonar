@@ -203,6 +203,20 @@ class InstallAndUninstall(unittest.TestCase):
         self.assertIn((self.target, "filesearch.py", "shell-install"), self.calls)
         self.assertEqual(ss.read_values(HKCU, self.key)["DisplayName"], "Sonar")
 
+    def test_install_keeps_the_index_current_and_goes_on_without_it(self):
+        ss.install(self.source, self.target)
+        self.assertIn((self.target, "filesearch.py", "keep-current", "on"), self.calls)
+        self.tool_rc[("filesearch.py", "keep-current")] = 1
+        self.assertEqual(ss.install(self.source, self.target), 0)
+        self.assertEqual(ss.read_values(HKCU, self.key)["DisplayName"], "Sonar")
+
+    def test_uninstall_stops_the_task_before_closing_what_runs(self):
+        ss.install(self.source, self.target)
+        with mock.patch.object(ss, "close_sonar_windows", lambda folder: self.calls.append("close") or 0):
+            self.uninstall()
+        self.assertLess(self.calls.index((self.target, "filesearch.py", "keep-current", "off")),
+                        self.calls.index("close"))
+
     def test_a_failed_shortcut_install_stops_setup(self):
         self.tool_rc[("filesearch.py", "shell-install")] = 1
         with self.assertRaises(ss.SetupError):

@@ -212,6 +212,12 @@ def install(source=SOURCE, target=TARGET):
         raise SetupError("Could not add the Start menu entry and the right-click entry:\n  " + out)
     say("Added Sonar to the Start menu. Press Ctrl+Alt+F anywhere to open it.")
     say('Added "Fast search here" to the right-click menu of folders and drives.')
+    rc, _ = run_tool(target, "filesearch.py", "keep-current", "on")
+    if rc:   # Sonar works without it: the window catches up when it opens
+        say("Could not add the scheduled task that keeps the file index current.")
+    else:
+        say("The file index now keeps itself current, every 5 minutes. To turn that off,")
+        say("run: filesearch keep-current off")
     register(target)
     say("Added Sonar to Installed apps, so it can be removed from Settings.")
     say()
@@ -237,12 +243,12 @@ def uninstall(target=TARGET, data_dir=DATA_DIR, root=HKCU, key=UNINSTALL_KEY):
                 raise SetupError("Clean room's copy of your drive was not deleted, so Sonar was left in place:\n  "
                                  + out + "\n  Run Uninstall again and choose Yes in the Windows prompt.")
         say("Deleted the drive copies. The changes those recordings saw stay as they are.")
-    if close_sonar_windows(target):
+    run_tool(target, "filesearch.py", "keep-current", "off")  # first, so it can't start again. Fine if never on
+    if close_sonar_windows(target):   # a catch-up under way too
         say("Closed the Sonar window.")
     rc, out = run_tool(target, "filesearch.py", "shell-uninstall")
     if rc:
         raise SetupError("Could not remove the Start menu entry and the right-click entry:\n  " + out)
-    run_tool(target, "filesearch.py", "keep-current", "off")  # fine when it was never on
     say("Removed the Start menu entry, Ctrl+Alt+F and the right-click entry.")
     if os.path.isdir(data_dir):
         shutil.rmtree(data_dir, ignore_errors=True)

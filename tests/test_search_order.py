@@ -265,6 +265,20 @@ class ClosestTests(OrderCase):
     def test_nothing_like_it(self):
         self.assertEqual(self.close("zzqqzzqq"), ([], None))
 
+    def test_two_or_three_letters_in_common_are_not_a_guess(self):
+        self.assertEqual(self.close("notzzqq"), ([], None))
+        self.assertEqual(self.close("she%"), ([], None))
+
+    def test_the_wrong_kind_is_said_not_guessed_around(self):
+        """notepad is there, only not as a video, so near misses are no help."""
+        r = fs.find(self.con, "C:", wd.read_query("notepad", "phrase"), kind="video")
+        self.assertEqual((r["results"], r.get("closest"), r["elsewhere"]), ([], None, True))
+        r = fs.find(self.con, "C:", wd.read_query("zzqqzzqq", "phrase"), kind="video")
+        self.assertFalse(r.get("elsewhere"))
+
+    def test_typescript_is_not_video(self):
+        self.assertNotIn("ts", fs.KINDS["video"])
+
 
 class CommandTests(OrderCase):
     def run_main(self, *argv):

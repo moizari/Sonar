@@ -937,12 +937,32 @@ def _cmd_arg(a):
     return '"' + "".join(out) + "\\" * (slashes * 2) + '"'
 
 
-def resolve_command(cmd):
+def find_program(name, cwd=None):
+    """The program a command starts, or None. The folder the command runs in
+    is looked in first, as cmd.exe does, then the PATH."""
+    here = os.path.join(cwd or os.getcwd(), name)
+    exts = [e for e in os.environ.get("PATHEXT", ".COM;.EXE;.BAT;.CMD").lower().split(";") if e]
+    typed = name.lower().endswith(tuple(exts))
+    for path in [here] * typed + [here + e for e in exts] + [here]:
+        if os.path.isfile(path):
+            return path
+    return None if os.path.dirname(name) else shutil.which(name)
+
+
+def missing_program(cmd, cwd=None):
+    """What to say when a command's program can't be found, so that nobody
+    approves a prompt for a command that can't run; None when it is there."""
+    if find_program(cmd[0], cwd):
+        return None
+    return f"There is no program called {cmd[0]} in {cwd or os.getcwd()} or on the PATH."
+
+
+def resolve_command(cmd, cwd=None):
     """The command as Popen takes it. A .cmd or .bat file (npm, for one) runs
     through cmd.exe, whose quote rules break a line with a quoted program and a
     quoted argument. So the whole line goes in one more pair of quotes, which
     /s takes off, and cmd.exe runs it as written (/d: no AutoRun commands)."""
-    exe = shutil.which(cmd[0]) or cmd[0]
+    exe = find_program(cmd[0], cwd) or cmd[0]
     if exe.lower().endswith((".cmd", ".bat")):
         comspec = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "cmd.exe")
         line = " ".join(['"' + exe + '"'] + [_cmd_arg(a) for a in cmd[1:]])
@@ -1531,6 +1551,9 @@ def cmd_run(args):
         drives = norm_drives(args.drive)
     except ValueError as e:
         raise SystemExit(f"cleanroom: {e}") from None
+    missing = missing_program(cmd)
+    if missing:
+        raise SystemExit(f"cleanroom: {missing}")
     return record(cmd, drives, args.keep_trace, os.getcwd(), CliReport())[0]
 
 

@@ -457,10 +457,11 @@ class CommandBar(tk.Canvas):
         # The hint sits on the box itself: a canvas's own text is always under it.
         self.hint = tk.Label(self.entry, text="A command to record, like pip install something", bd=0, padx=0,
                              pady=0, font=page.fonts["entry"], fg=th["sub"], bg=th["field"], cursor="xterm")
+        self.hint.ground = "field"
         self.hint.bind("<Button-1>", lambda e: self.entry.focus_set())
         self.bind("<Configure>", lambda e: self.draw())
         for tag, fn in (("record", lambda e: page.record()), ("cwd", lambda e: page.pick_cwd()),
-                        ("drive", page.drive_menu), ("field", lambda e: self.entry.focus_set())):
+                        ("drive", lambda e: page.drive_menu()), ("field", lambda e: self.entry.focus_set())):
             self.tag_bind(tag, "<Button-1>", fn)
             if tag != "field":
                 self.tag_bind(tag, "<Enter>", lambda e: self.configure(cursor="" if page.busy else "hand2"))
@@ -482,7 +483,7 @@ class CommandBar(tk.Canvas):
         fw.rounded(self, bx, y1, w - P, y2, 12 * s, fill=th["track"] if dim else th["button"], outline="",
                    tags=("art", "record"))
         ink = th["sub"] if dim else th["button_text"]
-        dot = th["sub"] if dim else ("#FF5A5A" if th["dark"] else "#FFFFFF")
+        dot = th["sub"] if dim else th["record_dot"]
         self.create_oval(bx + 20 * s, cy - 5 * s, bx + 30 * s, cy + 5 * s, fill=dot, outline="", tags=("art", "record"))
         self.create_text(bx + 38 * s, cy, anchor="w", text=label, font=f["button"], fill=ink, tags=("art", "record"))
         x2 = bx - 10 * s
@@ -618,6 +619,7 @@ class TopNote(tk.Canvas):
     def __init__(self, master, page):
         th, s = page.th, page.s
         super().__init__(master, bg=th["list_bg"], height=int(42 * s), highlightthickness=0, bd=0)
+        self.ground = "list_bg"
         self.page = page
         self.bind("<Configure>", lambda e: self.draw())
 
@@ -654,6 +656,7 @@ class Banner(tk.Canvas):
     def __init__(self, master, page):
         th, s = page.th, page.s
         super().__init__(master, bg=th["list_bg"], height=int(70 * s), highlightthickness=0, bd=0)
+        self.ground = "list_bg"
         self.page = page
         self.bind("<Configure>", lambda e: self.draw())
 
@@ -779,6 +782,7 @@ class CleanPage(fw.Page):
         self.head = SessionHead(self)
         self.changes_panel = fw.Panel(self, th, s)
         box = tk.Frame(self.changes_panel, bg=th["list_bg"])
+        box.ground = "list_bg"
         self.top_note = TopNote(box, self)
         self.top_note.pack(fill="x")
         self.banner_bar = Banner(box, self)
@@ -788,7 +792,6 @@ class CleanPage(fw.Page):
         self.actions = ActionBar(self)
         for lst in (self.sessions, self.changes):
             lst.motion = app.list.motion
-        self.menu = tk.Menu(self.root, tearoff=0)
         self.set_view("start")
         self.load_sessions()
 
@@ -853,35 +856,30 @@ class CleanPage(fw.Page):
             self.cwd = os.path.normpath(folder)
             self.bar.draw()
 
-    def drive_menu(self, e):
+    def drive_menu(self):
         if self.busy:
             return
-        self.menu.delete(0, "end")
-        self.menu.add_command(label="✓  C:   (always: the registry's copy comes from it)", state="disabled")
-        others = [d for d in fs.local_drives() if d["drive"].upper() != "C:"]
-        for d in others:
+        rows = [fw.menu_row("C:", None, on=True, off=True, sub="Always: the registry's copy comes from it")]
+        for d in fs.local_drives():
             name = d["drive"].upper()
-            if d["problem"]:
-                self.menu.add_command(label=f"     {name}   {d['problem']}", state="disabled")
+            if name == "C:":
                 continue
-            on = name in self.drives
-            self.menu.add_command(label=("✓  " if on else "     ") + name + (f"   {d['label']}" if d["label"] else ""),
-                                  command=lambda n=name: self.toggle_drive(n))
-        if not others:
-            self.menu.add_command(label="No other local drives", state="disabled")
-        self.popup(e)
+            if d["problem"]:
+                why = "Locked with BitLocker" if "BitLocker" in d["problem"] else \
+                    f"{d['fs']}, only NTFS works" if d["fs"] else "Can't be read right now"
+                rows.append(fw.menu_row(name, None, on=False, off=True, sub=why))
+            else:
+                rows.append(fw.menu_row(name, lambda n=name: self.toggle_drive(n), on=name in self.drives,
+                                        sub=d["label"]))
+        if len(rows) == 1:
+            rows.append(fw.menu_row("No other local drives", None, off=True))
+        self.app.drop_down(self.bar, "drive", rows)
 
     def toggle_drive(self, name):
         self.drives = sorted(set(self.drives) ^ {name}) if name != "C:" else self.drives
         if "C:" not in self.drives:
             self.drives = ["C:"] + self.drives
         self.bar.draw()
-
-    def popup(self, e):
-        try:
-            self.menu.tk_popup(e.x_root, e.y_root)
-        finally:
-            self.menu.grab_release()
 
     # --- recording ---
     def record(self):
@@ -890,6 +888,12 @@ class CleanPage(fw.Page):
         cmd = split_command(self.command.get())
         if not cmd:
             self.footer.set_status("Type the command to record first.", "warn")
+            self.bar.entry.focus_set()
+            return
+        missing = cr.missing_program(cmd, self.cwd)
+        if missing:
+            self.sessions.show_state("error", f"Can’t find {cmd[0]}.", missing + " Nothing was recorded.")
+            self.footer.set_status("Nothing ran", "warn")
             self.bar.entry.focus_set()
             return
         self.busy, self.recording_on, self.sd, self.ended_text = True, True, None, ""
@@ -922,7 +926,7 @@ class CleanPage(fw.Page):
     def start_command(self, cmd, sd):
         """cleanroom's start: the command, suspended, in this tab's console."""
         cols, rows = self.console.size()
-        pty = console.PtyProcess(cr.resolve_command(cmd), self.cwd, cols, rows, self.console.feed)
+        pty = console.PtyProcess(cr.resolve_command(cmd, self.cwd), self.cwd, cols, rows, self.console.feed)
         self.pty = self.console.pty = pty
         self.console.live = True
         return pty
@@ -1319,14 +1323,9 @@ class CleanPage(fw.Page):
             self.footer.set_status("Copied ", "ok", tail=text)
 
     def menu_at(self, e):
-        self.menu.delete(0, "end")
-        if self.view == "start":
-            self.menu.add_command(label="Open", accelerator="Enter", command=self.open_selected)
-            self.menu.add_command(label="Copy the session folder", accelerator="Ctrl+Shift+C", command=self.copy_path)
-        else:
-            self.menu.add_command(label="Show it", accelerator="Enter", command=self.open_selected)
-            self.menu.add_command(label="Copy path", accelerator="Ctrl+Shift+C", command=self.copy_path)
-        self.popup(e)
+        words = ("Open", "Copy the session folder") if self.view == "start" else ("Show it", "Copy path")
+        self.app.context([fw.menu_row(words[0], self.open_selected, keys="Enter"),
+                          fw.menu_row(words[1], self.copy_path, keys="Ctrl+Shift+C")], e)
 
     # --- keys ---
     def key(self, name):

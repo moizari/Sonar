@@ -10,9 +10,9 @@ All-in-one Windows tools to find where things are on a PC, and to put things bac
 - **cleanroom** runs one command (an installer, a `pip install`) under a kernel trace and records exactly which files and registry entries it changed. It can undo every one of those changes from a shadow copy, then check that nothing was missed.
 - **filesearch** finds any file or folder on a drive by name in about 0.01 s, from an index built off the NTFS file table and kept current by the change journal.
 
-All three also live in one window, with a tab for each. **Files** searches as you type, on the system drive or any other NTFS drive. **Registry** searches the registry, takes snapshots and compares them, and opens Registry Editor at any key it finds. **Clean room** records a command in a console inside the window, so you can answer its questions there, then lists what it changed and can undo it. The window opens with Ctrl+Alt+F or from a "Fast search here" right-click entry, follows the Windows light or dark setting, and shows the same icons Explorer does. The commands work exactly as they do without it.
+All three also live in one window, with a tab for each. **Files** searches as you type, on the system drive or any other NTFS drive. **Registry** searches the registry, takes snapshots and compares them, and opens Registry Editor at any key it finds. **Clean room** records a command in a console inside the window, so you can answer its questions there, then lists what it changed and can undo it. The window opens with Ctrl+Alt+F or from a "Fast search here" right-click entry, follows the Windows light or dark setting (or stays with one), comes in seven sets of colours for each, and shows the same icons Explorer does. The commands work exactly as they do without it.
 
-Plain Python, standard library only. No service, and nothing running in the background between commands.
+Plain Python, standard library only. No service, and nothing that stays running in the background. The one thing that runs by itself is a scheduled task that brings the file index up to date every 5 minutes and exits.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/window-dark.png">
@@ -28,7 +28,7 @@ Checking that an uninstall had really cleaned up after itself meant running `reg
 1. Download **Source code (zip)** from the [latest release](https://github.com/moizari/Sonar/releases/latest) and unzip it.
 2. Double-click **Setup.cmd**.
 
-Setup copies Sonar to `%LOCALAPPDATA%\Programs\Sonar`, adds it to the Start menu with the shortcut Ctrl+Alt+F, adds "Fast search here" to the right-click menu, lists it in Installed apps and opens it. Everything is for your account only, so it needs no administrator rights. Running Setup.cmd from a newer download updates Sonar in place.
+Setup copies Sonar to `%LOCALAPPDATA%\Programs\Sonar`, adds it to the Start menu with the shortcut Ctrl+Alt+F, adds "Fast search here" to the right-click menu, lists it in Installed apps, adds the scheduled task that keeps the file index current, and opens it. Everything is for your account only, so it needs no administrator rights. Running Setup.cmd from a newer download updates Sonar in place.
 
 Sonar brings its own Python, so nothing needs to be installed first. Setup downloads the official Python 3.15.2 ZIP from python.org (about 37 MB), uses it only if it matches python.org's checksum, and unpacks it inside Sonar's folder. It is Sonar's alone: it is not added to `PATH` or to Installed apps, and any other Python on the PC is left as it is. On a clean Windows the whole setup took 15 seconds.
 
@@ -84,12 +84,12 @@ Both registry searches found the same 4,011 matches for `python`. Memory when no
 
 **cleanroom** has an elevated helper flush the registry hives, take a Volume Shadow Copy and start an ETW trace of file, registry and process events. Your command then runs as you, inside a job object, so every child process is followed too. Afterwards only events from that process tree are kept, and each touched file and key is compared with the shadow copy, so files that were only read don't count. Undo restores from the shadow copy and only ever touches what is in the record. The trace is read with `ctypes` calls to the Windows trace and TDH APIs, so no .NET or third-party package is involved. [More in docs/cleanroom.md](docs/cleanroom.md)
 
-**filesearch** reads every name on the drive with `FSCTL_QUERY_FILE_LAYOUT`, including every hard link, so `System32\notepad.exe` is found even though its main name is in `WinSxS`. The names go into SQLite with an FTS5 trigram index. Each search first replays the NTFS change journal from where the last one stopped, which needs no administrator rights, so results match the disk as it is now. The window asks the Windows shell for each result's icon on a separate thread, so programs and shortcuts show their own icons and typing never waits. [More in docs/filesearch.md](docs/filesearch.md)
+**filesearch** reads every name on the drive with `FSCTL_QUERY_FILE_LAYOUT`, including every hard link, so `System32\notepad.exe` is found even though its main name is in `WinSxS`. The names go into SQLite with an FTS5 trigram index. Each search first replays the NTFS change journal from where the last one stopped, which needs no administrator rights, so results match the disk as it is now. When the journal no longer reaches back far enough, the gap is filled from the folders that changed since, also without administrator rights. The window asks the Windows shell for each result's icon on a separate thread, so programs and shortcuts show their own icons and typing never waits. [More in docs/filesearch.md](docs/filesearch.md)
 
 ## What it changes on your PC
 
 - **regsearch** only reads the registry. Its snapshots and index are files in `%LOCALAPPDATA%\Sonar`.
-- **filesearch** keeps its index in the same folder. `shell-install` adds the right-click entry (under `HKCU\Software\Classes`) and a Start menu shortcut, for your account only, and `shell-uninstall` removes both. `keep-current on` adds a scheduled task that runs as you, and `keep-current off` removes it.
+- **filesearch** keeps its index in the same folder. `shell-install` adds the right-click entry (under `HKCU\Software\Classes`) and a Start menu shortcut, for your account only, and `shell-uninstall` removes both. `keep-current on` (which Setup runs) adds a scheduled task that runs as you, and `keep-current off` removes it.
 - **cleanroom** takes a shadow copy of C: for each session. It uses disk space until `cleanroom undo` or `cleanroom accept` deletes it. Undo touches only what is in the session's record, and first copies anything it removes or overwrites into the session's folder.
 
 Uninstall.cmd removes all of it. Without it, to remove Sonar completely, run `filesearch shell-uninstall` and `filesearch keep-current off`, run `cleanroom accept` for any session that `cleanroom list` shows with a shadow copy, then delete the Sonar folder and `%LOCALAPPDATA%\Sonar`.
@@ -104,7 +104,9 @@ src/
   cleanroom.py          record and undo one command
   etw.py                reads ETW trace files (used by cleanroom)
   filesearch.py         file index, change journal, right-click entry
+  filerepair.py         fills a gap in the file index without administrator rights
   filesearch_window.py  the Sonar window, its tabs and the Files tab
+  looks.py              the window's sets of colours, and which one is picked
   regsearch_window.py   the Registry tab
   words.py              what counts as a match, and which matches come first
   cleanroom_window.py   the Clean room tab
@@ -124,7 +126,7 @@ docs/                   design notes and measurements for each tool
 python -m unittest discover tests
 ```
 
-Most tests run against fakes: a registry held in a dict, file-table and change-journal records built in memory, and a small made-up drive. They cover matching, snapshot diffs, rebuilding key names from trace events, journal replay (renames, moves, deletes, hard links, and a journal that has moved past the index), and searching through the full-text index against a plain scan. A few use the real machine without changing it: they read part of the real registry, read the real change journal, and add and remove a test key under `HKCU\Software\sonar-selftest`. One test fails if `regsearch.py` ever calls a registry function that writes.
+Most tests run against fakes: a registry held in a dict, file-table and change-journal records built in memory, and a small made-up drive. They cover matching, snapshot diffs, rebuilding key names from trace events, journal replay (renames, moves, deletes, hard links, and a journal that has moved past the index), filling the gap that leaves, and searching through the full-text index against a plain scan. A few use the real machine without changing it: they read part of the real registry, read the real change journal, list a temporary folder by file ID, and add and remove a test key under `HKCU\Software\sonar-selftest`. One test fails if `regsearch.py` ever calls a registry function that writes.
 
 The window's tests open it hidden, on the same fakes, and drive each tab the way a click or a key would. In the Clean room tab's tests the elevated helper and the command's console are stand-ins, so nothing asks for administrator rights. The commands' own output and exit codes are pinned by tests, so the window can't change them.
 
@@ -133,7 +135,7 @@ The window's tests open it hidden, on the same fakes, and drive each tab the way
 - Windows only. There is no macOS or Linux version: neither has a registry, and the file index, the recording and the undo are built on NTFS, ETW and Volume Shadow Copy, which only Windows has.
 - File search needs an NTFS drive.
 - cleanroom follows the command's own processes. Work handed to a Windows service, such as an `.msi` install running inside the Windows Installer service, is not in its record. `cleanroom verify --everywhere` and `regsearch diff` show what it misses.
-- The change journal on a busy system drive reaches back only a few hours. If more changes than that happen between two catch-ups, filesearch carries on from the oldest change the journal still holds, and every search names the hours that may be wrong until `filesearch build` fills them. The optional scheduled task (`filesearch keep-current on`) catches up every 30 minutes so this rarely happens.
+- The change journal on a busy system drive can reach back only minutes. The scheduled task catches up every 5 minutes, and fills any gap by reading the folders that changed since, which takes about half a minute. Until then every search names the time that may be wrong. Folders only an administrator can open, nearly all of them Windows' own, wait for the next `filesearch build`.
 
 ## License
 

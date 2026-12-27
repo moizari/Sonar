@@ -214,7 +214,7 @@ class SnapList(fw.ResultList):
         super().__init__(master, page)
         self.page, self.row_h = page, int(62 * page.s)
         for tag, fn in (("cmp-now", lambda e: page.compare_now(self.selected()["name"])),
-                        ("cmp-with", lambda e: page.compare_menu(e))):
+                        ("cmp-with", lambda e: page.compare_menu())):
             self.tag_bind(tag, "<Button-1>", fn)
             self.tag_bind(tag, "<Enter>", lambda e: self.configure(cursor="hand2"))
             self.tag_bind(tag, "<Leave>", lambda e: self.configure(cursor=""))
@@ -321,12 +321,12 @@ class Switch(tk.Canvas):
         self.create_text(w - 20 * s, 24 * s, anchor="e", text=note, font=p.fonts["count"], fill=th["sub"])
 
 
-class SearchHeader(tk.Canvas):
+class SearchHeader(fw.Buttons, tk.Canvas):
     """The words to find, then how and where to look."""
 
     def __init__(self, page):
         th, s = page.th, page.s
-        super().__init__(page, bg=th["page"], height=int(118 * s), highlightthickness=0, bd=0)
+        tk.Canvas.__init__(self, page, bg=th["page"], height=int(118 * s), highlightthickness=0, bd=0)
         self.page = page
         self.entry = tk.Entry(self, textvariable=page.query, font=page.fonts["entry"], bd=0, relief="flat",
                               highlightthickness=0, bg=th["field"], fg=th["text"], insertbackground=th["cursor"],
@@ -334,14 +334,10 @@ class SearchHeader(tk.Canvas):
                               selectforeground=th["select_text"])
         self.entry_id = self.create_window(0, 0, window=self.entry, anchor="w")
         self.bind("<Configure>", lambda e: self.draw())
-        binds = [("roots", page.roots_menu), ("how", page.how_menu), ("index", lambda e: page.toggle_index()),
-                 ("field", lambda e: self.entry.focus_set())]
-        binds += [(f"m-{mode}", lambda e, m=mode: page.set_mode(m)) for mode, _ in MODES]
-        for tag, fn in binds:
-            self.tag_bind(tag, "<Button-1>", fn)
-            if tag != "field":
-                self.tag_bind(tag, "<Enter>", lambda e: self.configure(cursor="hand2"))
-                self.tag_bind(tag, "<Leave>", lambda e: self.configure(cursor=""))
+        actions = {"roots": page.roots_menu, "how": page.how_menu, "index": page.toggle_index,
+                   "field": self.entry.focus_set}
+        actions.update((f"m-{mode}", lambda m=mode: page.set_mode(m)) for mode, _ in MODES)
+        self.buttons(page.app, actions)
 
     def draw(self):
         if self.winfo_width() > 1:
@@ -368,12 +364,12 @@ class SearchHeader(tk.Canvas):
         x = fw.draw_segments(self, P, oy, [(f"m-{m}", label, m == p.mode) for m, label in MODES], th, s, f,
                              tags=("art",)) + 8 * s
         x = fw.draw_chip(self, x, oy, "In " + ROOT_CHOICES[p.roots_i][0], th, s, ui, p.roots_i != 0, "registry",
-                         ("art", "roots")) + 6 * s
+                         ("art", "roots"), **self.look("roots")) + 6 * s
         how, check = dict(fw.CHOICES["how"])[p.how], "Use the index"
         check_w = 46 * s + ui.measure(check)
         if x + fw.chip_width(how, th, s, ui) + 12 * s + check_w > w - P:
             x, oy = P, 130 * s
-        fw.draw_chip(self, x, oy, how, th, s, ui, p.how != "phrase", tags=("art", "how"))
+        fw.draw_chip(self, x, oy, how, th, s, ui, p.how != "phrase", tags=("art", "how"), **self.look("how"))
         fw.draw_check(self, w - P - check_w, oy, check, p.use_index, th, s, ui, tags=("art", "index"))
         height = int(oy + 28 * s)
         if int(self.cget("height")) != height:
@@ -429,10 +425,12 @@ class DiffHead(tk.Canvas):
     def __init__(self, master, page):
         th, s = page.th, page.s
         super().__init__(master, bg=th["list_bg"], height=int(48 * s), highlightthickness=0, bd=0)
+        self.ground = "list_bg"
         self.page = page
         self.entry = tk.Entry(self, textvariable=page.filter, font=page.fonts["ui"], bd=0, relief="flat",
                               highlightthickness=0, bg=th["list_bg"], fg=th["text"], insertbackground=th["cursor"],
                               selectbackground=th["select_bg"], selectforeground=th["select_text"])
+        self.entry.ground = "list_bg"
         self.entry_id = self.create_window(0, 0, window=self.entry, anchor="w")
         self.bind("<Configure>", lambda e: self.draw())
         self.tag_bind("filter", "<Button-1>", lambda e: self.entry.focus_set())
@@ -503,6 +501,7 @@ class RegistryPage(fw.Page):
         self.snaps_panel.hold(self.snaps)
         self.diff_panel = fw.Panel(self, th, s)
         box = tk.Frame(self.diff_panel, bg=th["list_bg"])
+        box.ground = "list_bg"
         self.diffhead = DiffHead(box, self)
         self.diffhead.pack(fill="x")
         self.diff = DiffList(box, self)
@@ -510,7 +509,6 @@ class RegistryPage(fw.Page):
         self.diff_panel.hold(box)
         for lst in (self.list, self.snaps, self.diff):
             lst.motion = app.list.motion
-        self.menu = tk.Menu(self.root, tearoff=0)
         self.set_view("search")
         self.list.show_state("start", START, self.start_body())
         self.ready_status()
@@ -582,24 +580,15 @@ class RegistryPage(fw.Page):
         elif self.asked() != self.searched and self.asked()[0]:
             self.search()
 
-    def choices(self, e, items, chosen, pick):
-        self.menu.delete(0, "end")
-        for value, label in items:
-            self.menu.add_command(label=("✓  " if value == chosen else "     ") + label,
-                                  command=lambda v=value: pick(v))
-        self.popup(e)
+    def choices(self, tag, items, chosen, pick):
+        self.app.drop_down(self.header, tag, [fw.menu_row(label, lambda v=value: pick(v), on=value == chosen)
+                                              for value, label in items])
 
-    def roots_menu(self, e):
-        self.choices(e, [(i, label) for i, (label, _) in enumerate(ROOT_CHOICES)], self.roots_i, self.set_roots)
+    def roots_menu(self):
+        self.choices("roots", [(i, label) for i, (label, _) in enumerate(ROOT_CHOICES)], self.roots_i, self.set_roots)
 
-    def how_menu(self, e):
-        self.choices(e, fw.CHOICES["how"], self.how, self.set_how)
-
-    def popup(self, e):
-        try:
-            self.menu.tk_popup(e.x_root, e.y_root)
-        finally:
-            self.menu.grab_release()
+    def how_menu(self):
+        self.choices("how", fw.CHOICES["how"], self.how, self.set_how)
 
     # --- work on a thread ---
     def run_job(self, work, done):
@@ -716,7 +705,7 @@ class RegistryPage(fw.Page):
         if self.mode != "data":
             return f"You are looking {WHERE[self.mode]} only.", "Look in names and data", lambda: self.set_mode("data")
         if self.roots_i != len(ROOT_CHOICES) - 1:
-            return "Try fewer letters, or look in more of the registry.", "Look in HKU too", \
+            return "Try fewer letters, or look in more of the registry.", "Look everywhere", \
                 lambda: self.set_roots(len(ROOT_CHOICES) - 1)
         return "Try fewer letters, or check the spelling.", None, None
 
@@ -756,6 +745,9 @@ class RegistryPage(fw.Page):
             self.footer.set_status("Wait for this one to finish.", "info")
             return
         path = rs.snap_path(name)
+        if rs.is_file_index(path):
+            self.footer.set_status("The Files tab keeps its index under that name.", "warn")
+            return
         if os.path.exists(path) and not messagebox.askyesno("Sonar", f"Take the snapshot {name} again? The one "
                                                                      "saved now is replaced.", parent=self.root):
             return
@@ -816,17 +808,13 @@ class RegistryPage(fw.Page):
 
         self.run_job(work, done)
 
-    def compare_menu(self, e):
+    def compare_menu(self):
         chosen = self.snaps.selected()
         if not chosen:
             return
-        self.menu.delete(0, "end")
         others = [i["name"] for i in self.snaps.items if i["name"] != chosen["name"]]
-        if not others:
-            self.menu.add_command(label="No other snapshot yet", state="disabled")
-        for name in others:
-            self.menu.add_command(label=name, command=lambda n=name: self.compare(chosen["name"], n))
-        self.popup(e)
+        rows = [fw.menu_row(name, lambda n=name: self.compare(chosen["name"], n)) for name in others]
+        self.app.drop_down(self.snaps, "cmp-with", rows or [fw.menu_row("No other snapshot yet", None, off=True)])
 
     def show_diff(self, old, new, mo, mn, d, err, seconds):
         if err is not None:
@@ -908,22 +896,20 @@ class RegistryPage(fw.Page):
             self.footer.set_status("Copied ", "ok", tail=text)
 
     def menu_at(self, e):
-        self.menu.delete(0, "end")
         if self.view == "search":
             m = self.list.selected()
-            self.menu.add_command(label="Open in Registry Editor", accelerator="Enter", command=self.open_selected)
-            self.menu.add_command(label="Copy key path", accelerator="Ctrl+Shift+C", command=self.copy_path)
+            rows = [fw.menu_row("Open in Registry Editor", self.open_selected, keys="Enter"),
+                    fw.menu_row("Copy key path", self.copy_path, keys="Ctrl+Shift+C")]
             if m and m[0] in ("NAME", "DATA") and m[3]:
-                self.menu.add_command(label="Copy value", command=lambda: self.copy_path(m[3]))
+                rows.append(fw.menu_row("Copy value", lambda: self.copy_path(m[3])))
         elif self.view == "snapshots":
             item = self.snaps.selected()
-            self.menu.add_command(label="Compare with now", accelerator="Enter",
-                                  command=lambda: self.compare_now(item["name"]))
-            self.menu.add_command(label="Take it again", command=lambda: self.take(item["name"]))
+            rows = [fw.menu_row("Compare with now", lambda: self.compare_now(item["name"]), keys="Enter"),
+                    fw.menu_row("Take it again", lambda: self.take(item["name"]))]
         else:
-            self.menu.add_command(label="Open", accelerator="Enter", command=self.open_selected)
-            self.menu.add_command(label="Copy path", accelerator="Ctrl+Shift+C", command=self.copy_path)
-        self.popup(e)
+            rows = [fw.menu_row("Open", self.open_selected, keys="Enter"),
+                    fw.menu_row("Copy path", self.copy_path, keys="Ctrl+Shift+C")]
+        self.app.context(rows, e)
 
     # --- keys ---
     def key(self, name):

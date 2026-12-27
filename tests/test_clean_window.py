@@ -66,7 +66,9 @@ class CleanTabCase(tw.WindowCase):
         FakePty.made = []
         self.sessions = tempfile.mkdtemp(prefix="sonar-clean-")
         self.addCleanup(shutil.rmtree, self.sessions, True)
+        self.real_missing = cr.missing_program   # most tests record commands this PC need not have
         for target, name, value in ((cr, "SESSIONS", self.sessions), (console, "PtyProcess", FakePty),
+                                    (cr, "missing_program", lambda cmd, cwd=None: None),
                                     (cr, "is_admin", lambda: False)):
             patch = mock.patch.object(target, name, value)
             patch.start()
@@ -85,6 +87,15 @@ class CleanTabCase(tw.WindowCase):
         app = self.make(dark=dark)
         app.show_tab("cleanroom")
         return app, app.pages["cleanroom"]
+
+    def test_a_missing_program_is_said_before_windows_asks(self):
+        _app, p = self.page()
+        p.command.set("zz-no-such-program /S")
+        with mock.patch.object(cr, "missing_program", self.real_missing), mock.patch.object(cr, "record") as record:
+            p.record()
+            record.assert_not_called()
+        self.assertFalse(p.busy)
+        self.assertEqual(p.sessions.title, "Can’t find zz-no-such-program.")
 
     def fake_record(self, steps, gate=None):
         """A cr.record that tells the report the given steps. 'run' starts the

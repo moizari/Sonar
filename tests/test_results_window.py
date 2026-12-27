@@ -168,6 +168,14 @@ class OptionTests(ResultsCase):
         app.list.action()
         self.assertIsNone(app.kind)
 
+    def test_a_name_that_is_there_as_another_kind_is_not_called_missing(self):
+        app = self.ready()
+        app.choose("kind", "video")
+        with mock.patch.object(fs, "find", lambda *a, **k: dict(answer([]), elsewhere=True)):
+            self.type(app, "readme")
+        self.assertEqual(app.list.title, "No video called “readme”.")
+        self.assertEqual(app.list.action_label, "Look at everything")
+
 
 class ListTests(ResultsCase):
     def test_scrolling_down_brings_the_rest(self):

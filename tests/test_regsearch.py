@@ -15,6 +15,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 
 SRC = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "src")
 sys.path.insert(0, SRC)
@@ -422,6 +423,30 @@ class SnapshotDiffTests(unittest.TestCase):
             self.assertEqual(meta["keys"], 13)
         finally:
             rs.DATA_DIR = saved
+
+    def test_a_dot_in_a_name_is_part_of_the_name(self):
+        with mock.patch.object(rs, "DATA_DIR", self.dir):
+            self.assertEqual(rs.snap_path("python 3.14"), os.path.join(self.dir, "python 3.14.db"))
+            self.assertEqual(rs.snap_path("x.DB"), os.path.join(self.dir, "x.DB"))
+            self.assertEqual(rs.snap_path(r"C:\a\b.sqlite"), r"C:\a\b.sqlite")
+            self.snap("python 3.14", sample_tree(), folders=[])
+            self.assertEqual([n for n, _, _ in rs.list_snapshots()], ["python 3.14"])
+            # Older versions saved it with no .db: still listed, still found under its name.
+            os.rename(os.path.join(self.dir, "python 3.14.db"), os.path.join(self.dir, "python 3.14"))
+            self.assertEqual([n for n, _, _ in rs.list_snapshots()], ["python 3.14"])
+            self.assertEqual(rs.snap_path("python 3.14"), os.path.join(self.dir, "python 3.14"))
+
+    def test_a_snapshot_never_replaces_the_file_index(self):
+        with mock.patch.object(rs, "DATA_DIR", self.dir), mock.patch.object(rs, "write_snapshot") as write:
+            for name in ("files-c", "FILES-D.db", os.path.join(self.dir, "files-c.db")):
+                with self.assertRaises(SystemExit), contextlib.redirect_stdout(io.StringIO()):
+                    rs.main(["snap", name])
+            write.assert_not_called()
+
+    def test_an_empty_word_does_not_list_the_whole_registry(self):
+        with self.assertRaises(SystemExit) as e:
+            rs.main(["search", ""])
+        self.assertIn("empty", str(e.exception))
 
     def test_snapshot_on_a_network_path_opens(self):
         import sqlite3

@@ -8,7 +8,7 @@
     filesearch shell-install          add "Fast search here" to the right-click menu and a Start menu
                                       entry "Sonar" with the shortcut Ctrl+Alt+F (your account only)
     filesearch shell-uninstall        remove both again
-    filesearch keep-current on|off    optional: catch up every 30 minutes (a scheduled task, off by default)
+    filesearch keep-current on|off    catch up every 5 minutes, and fill any gap (a scheduled task)
     filesearch info
 
 How it stays current without running in the background: NTFS keeps a change
@@ -17,16 +17,20 @@ reads the journal from where the last search stopped and applies those
 changes to the index, so results always match the drive as it is now. Reading
 the journal needs no administrator rights, but Windows leaves the names out
 of what it gives a normal user, so each changed file is opened by its ID to
-learn its current name. Only the first build (reading the whole file table)
-needs administrator rights.
+learn its current name. When the journal no longer reaches back far enough,
+`filesearch catch-up` fills the gap from the folders that changed since (see
+filerepair). Only the first build (reading the whole file table) needs
+administrator rights.
 """
 
 from __future__ import annotations
 
 import argparse
+import contextlib
 import ctypes
 import ctypes.wintypes as wt
 import datetime as _dt
+import math
 import os
 import re
 import shutil
@@ -60,6 +64,7 @@ GENERIC_READ = 0x80000000
 SHARE_ALL = 7
 OPEN_EXISTING = 3
 BACKUP_SEMANTICS = 0x02000000
+OPEN_REPARSE_POINT = 0x00200000
 INVALID_HANDLE = wt.HANDLE(-1).value
 FSCTL_QUERY_USN_JOURNAL = 0x000900F4
 FSCTL_QUERY_FILE_LAYOUT = 0x00090277
@@ -285,12 +290,20 @@ def id_of_path(path):
         kernel32.CloseHandle(h)
 
 
+def open_id(hroot, frn, access=0):
+    """(handle, 0) on the file with this ID, or (None, error code). A link to
+    another folder or file is opened itself, never followed: Windows refuses
+    to follow one from an ID, with the same error as for a file that is gone."""
+    desc = ctypes.create_string_buffer(struct.pack("<IIq8x", 24, 0, s64(frn)), 24)
+    h = kernel32.OpenFileById(hroot, desc, access, SHARE_ALL, None, BACKUP_SEMANTICS | OPEN_REPARSE_POINT)
+    return (None, ctypes.get_last_error()) if h in (None, INVALID_HANDLE) else (h, 0)
+
+
 def path_of_id(hroot, frn):
     """Current full path of a file ID, or (None, error code) if it can't be opened."""
-    desc = ctypes.create_string_buffer(struct.pack("<IIq8x", 24, 0, s64(frn)), 24)
-    h = kernel32.OpenFileById(hroot, desc, 0, SHARE_ALL, None, BACKUP_SEMANTICS)
-    if h in (None, INVALID_HANDLE):
-        return None, ctypes.get_last_error()
+    h, err = open_id(hroot, frn)
+    if err:
+        return None, err
     try:
         size = 1024
         while True:
@@ -607,7 +620,7 @@ def apply_journal(con, records, live):
 
 def index_gap(meta):
     """{'from': t, 'to': t} when the index may be missing changes made between
-    those times (unix seconds), else None. Only a rebuild clears it."""
+    those times (unix seconds), else None. A repair or a build clears it."""
     if meta.get("gap_from") is None:
         return None
     return {"from": float(meta["gap_from"]), "to": float(meta.get("gap_to") or meta["gap_from"])}
@@ -621,8 +634,8 @@ def update(con, drive):
     update (a busy hour, or a PC asleep while the catch-up task should have
     run), or was deleted and made again, the changes in between are gone. The
     index then carries on from the oldest change the journal still holds, so
-    everything from there on is found, and it notes the gap until the next
-    build fills it."""
+    everything from there on is found, and it notes the gap until a repair
+    (see filerepair) or a build fills it."""
     t0 = time.time()
     hroot = open_root(drive)
     try:
@@ -680,7 +693,7 @@ def try_update(con, drive):
         return {"gap": index_gap(read_meta(con)), "error": e.strerror or str(e)}
 
 
-def gap_text(gap, fix="`filesearch build` fills the gap."):
+def gap_text(gap, fix="`filesearch catch-up` fills the gap."):
     """What a gap in the index means, and the fix, in one line."""
     a, b = (_dt.datetime.fromtimestamp(gap[k]) for k in ("from", "to"))
     until = f"{b:%H:%M}" if b.date() == a.date() else when_text(gap["to"])
@@ -841,7 +854,7 @@ KINDS = {   # what --kind and the window's menu offer, by extension (folders asi
                            "epub one".split()),
     "pictures": frozenset("jpg jpeg jfif png gif bmp webp svg ico tif tiff heic heif avif raw cr2 cr3 nef arw dng "
                           "psd ai".split()),
-    "video": frozenset("mp4 mkv mov avi wmv webm m4v mpg mpeg flv ts m2ts 3gp".split()),
+    "video": frozenset("mp4 mkv mov avi wmv webm m4v mpg mpeg flv m2ts 3gp".split()),   # not ts: nearly always TypeScript
     "audio": frozenset("mp3 wav flac m4a aac ogg opus wma aiff mid".split()),
 }
 SORTS = ("best", "name", "path", "date", "size")
@@ -1079,11 +1092,18 @@ def find(con, drive, q, guess=True, **kw):
     """search() for a words.Query. When nothing at all holds what was typed
     (and guess is on), the closest there is, with r["closest"] saying what was looked for
     instead: the same words in any order, one wrong letter, any one of the
-    words, then the start of the word."""
+    words, then the start of the word (at least 4 letters and 60% of
+    it: fewer are in some name by chance). When the names are there but not as
+    the kind or type asked for, there is no guess, and r["elsewhere"] is True."""
     r = search(con, drive, q.terms, all_terms=q.every, exclude=q.without, exts=q.exts, **kw)
     if r["results"] or not guess or any(getattr(t, "exact", False) or wd.compiled(t).wild or wd.compiled(t).folder is not None
                            for t in q.terms):
         return r
+    if kw.get("kind") or q.exts:
+        wider = dict(kw, kind=None, limit=1)
+        if search(con, drive, q.terms, all_terms=q.every, exclude=q.without, **wider)["results"]:
+            r["elsewhere"] = True
+            return r
     parts = [w for t in q.terms for w in t.split()]
     tries = []
     if len(parts) > 1:
@@ -1092,7 +1112,7 @@ def find(con, drive, q, guess=True, **kw):
         word = parts[0]
         if len(word) >= 6:
             tries.append(([wd.Near(word)], True))
-        tries += [([word[:n]], True) for n in range(len(word) - 1, max(2, len(word) // 2 - 1), -1)]
+        tries += [([word[:n]], True) for n in range(len(word) - 1, max(4, math.ceil(len(word) * 0.6)) - 1, -1)]
     for terms, every in tries:
         close = search(con, drive, terms, all_terms=every, exclude=q.without, exts=q.exts, **kw)
         if close["results"]:
@@ -1281,7 +1301,8 @@ def cmd_build(drive, progress=None):
         report("failed", why=failure_text(r.get("error"), drive))
         return 1
     try:
-        os.replace(os.path.join(workdir, "index.db"), db_path(drive))
+        with only_one(drive, 120):   # a catch-up under way has the old index open
+            os.replace(os.path.join(workdir, "index.db"), db_path(drive))
     except PermissionError:
         shutil.rmtree(workdir, ignore_errors=True)
         print(f"The new index could not replace {db_path(drive)}: another program has it open. "
@@ -1593,34 +1614,94 @@ def shortcut_installed(lnk=START_MENU_LNK):
 
 TASK_NAME = "Sonar file index catch-up"
 CATCH_UP_LOG = os.path.join(rs.DATA_DIR, "files-catch-up.log")
+LOG_LINES = 2000     # about a week of catch-ups
+KEEP_MINUTES = 5     # a busy system drive's journal has been seen to reach back only 8
+REPAIR_TRIES = 3     # a gap can open again while one is being filled; the next catch-up takes it from there
+
+
+kernel32.CreateMutexW.restype = wt.HANDLE
+kernel32.CreateMutexW.argtypes = [ctypes.c_void_p, wt.BOOL, wt.LPCWSTR]
+kernel32.WaitForSingleObject.argtypes = [wt.HANDLE, wt.DWORD]
+kernel32.ReleaseMutex.argtypes = [wt.HANDLE]
+WAIT_OBJECT_0, WAIT_ABANDONED = 0, 0x80   # abandoned: whoever held it was ended, and it is ours now
+
+
+@contextlib.contextmanager
+def only_one(drive, seconds):
+    """One catch-up, or one new index taking its place, at a time. Waits for
+    its turn up to that many seconds; gives False if it never came. Windows
+    lets go of it for a program that is ended."""
+    h = kernel32.CreateMutexW(None, False, f"Local\\Sonar file index {drive.rstrip(':')}")
+    mine = bool(h) and kernel32.WaitForSingleObject(h, int(seconds * 1000)) in (WAIT_OBJECT_0, WAIT_ABANDONED)
+    try:
+        yield mine
+    finally:
+        if mine:
+            kernel32.ReleaseMutex(h)
+        if h:
+            kernel32.CloseHandle(h)
+
+
+def _gap_span(gap):
+    return f"from {when_text(gap['from'])} to {when_text(gap['to'])}"
+
+
+def catch_up(con, drive):
+    """Replay the journal and, when it no longer reaches the index's last
+    update, fill the gap. Returns what happened, in a line for the log."""
+    st = update(con, drive)
+    parts = [f"{rs.plural(st['updated'] + st['removed'], 'change')} in {st['seconds']:.2f} s"]
+    for _ in range(REPAIR_TRIES):
+        if not st["gap"]:
+            break
+        import filerepair
+        gap, fixed = st["gap"], filerepair.repair(con, drive)
+        if fixed:
+            parts.append(f"filled the gap {_gap_span(gap)}: "
+                         f"{rs.plural(fixed['updated'] + fixed['removed'], 'change')} in {fixed['seconds']:.0f} s")
+        st = update(con, drive)   # what changed while it was being filled
+    return ", ".join(parts) + (f" (gap {_gap_span(st['gap'])})" if st["gap"] else "")
 
 
 def cmd_catch_up(drive):
-    """Apply the change journal to the index and exit. Run every 30 minutes by
-    the optional scheduled task, so the index never falls further behind than
-    the journal reaches back (a few hours on a busy system drive)."""
-    t0 = time.time()
-    con = open_index(drive)
-    if con is None:
-        line = "no index"
-    else:
-        try:
-            st = update(con, drive)
-            line = f"{rs.plural(st['updated'] + st['removed'], 'change')} in {st['seconds']:.2f} s"
-            if st["gap"]:
-                line += f" (gap from {when_text(st['gap']['from'])} to {when_text(st['gap']['to'])})"
-        except Exception as e:
-            line = f"failed: {e}"
-        finally:
-            con.close()
+    """Bring the index up to date, fill any gap in it, and exit. Run by the
+    scheduled task and by the window when it finds a gap, both with no
+    console, so what happened also goes in the log."""
+    t0, rc, said = time.time(), 1, None
+    with only_one(drive, 600) as mine:
+        con = open_index(drive) if mine else None   # opened only now: a new index can't replace an open file
+        if con is None:
+            line = "no index" if mine else "skipped: another catch-up is still running"
+            said = no_index_text(drive) if mine else "Another catch-up is still running."
+        else:
+            try:
+                line, rc = catch_up(con, drive), 0
+                said = f"{drive} is up to date: {line}."
+            except Exception as e:
+                line = f"failed: {e}"
+                said = f"The catch-up of {drive} failed: {e}"
+            finally:
+                con.close()
     lines = []
     if os.path.exists(CATCH_UP_LOG):
         with open(CATCH_UP_LOG, encoding="utf-8") as f:
-            lines = f.read().splitlines()[-199:]
+            lines = f.read().splitlines()[-(LOG_LINES - 1):]
     lines.append(f"{time.strftime('%Y-%m-%d %H:%M', time.localtime(t0))}  {drive}  {line}  peak {peak_mb()} MB")
     with open(CATCH_UP_LOG, "w", encoding="utf-8") as f:
         f.write("\n".join(lines) + "\n")
-    return 0
+    out = sys.stderr if rc else sys.stdout
+    if out:   # None under pythonw
+        print(said, file=out)
+    return rc
+
+
+def start_catch_up(drive):
+    """`filesearch catch-up` as a program of its own with no window, so the
+    Sonar window stays quick while a gap is filled, and closing it does not
+    stop the filling."""
+    return subprocess.Popen([_pythonw(), os.path.join(HERE, "filesearch.py"), "catch-up", "--drive", drive],
+                            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                            creationflags=subprocess.CREATE_NO_WINDOW | subprocess.BELOW_NORMAL_PRIORITY_CLASS)
 
 
 def last_catch_up():
@@ -1644,7 +1725,7 @@ def _pythonw():
     return w if os.path.exists(w) else _python_exe()
 
 
-def keep_current(action, minutes=30):
+def keep_current(action, minutes=KEEP_MINUTES):
     """on: a scheduled task, as you, every N minutes while you are signed in.
     No administrator rights, no window, nothing running between runs."""
     if action == "on":
@@ -1658,8 +1739,15 @@ def keep_current(action, minutes=30):
     return r.returncode, (r.stdout + r.stderr).strip()
 
 
-def keep_current_is_on():
-    return keep_current("status")[0] == 0
+def keep_current_every():
+    """How many minutes apart the scheduled task runs, or None when there is
+    none. One made by an older Sonar keeps its 30 until it is turned on again."""
+    r = subprocess.run(["schtasks", "/Query", "/TN", TASK_NAME, "/XML"], capture_output=True, text=True,
+                       errors="replace")
+    if r.returncode:
+        return None
+    m = re.search(r"<Interval>PT(?:(\d+)H)?(?:(\d+)M)?</Interval>", r.stdout)
+    return (int(m.group(1) or 0) * 60 + int(m.group(2) or 0) if m else 0) or KEEP_MINUTES
 
 
 def cmd_info(drive):
@@ -1678,12 +1766,19 @@ def cmd_info(drive):
         gap = index_gap(meta)
         if gap:
             print("  " + gap_text(gap))
-    places = shell_installed()
-    if keep_current_is_on():
+        if meta.get("repaired"):
+            closed = int(meta.get("closed") or 0)
+            print(f"  last gap filled {when_text(float(meta['repaired']))}"
+                  + (f", except in {rs.plural(closed, 'folder')} only an administrator can open "
+                     "(`filesearch build` reads those too)" if closed else ""))
+    places, every = shell_installed(), keep_current_every()
+    if every:
         last = last_catch_up()
-        print("Keep current: on, every 30 minutes. " + (f"Last run {last}." if last else "It hasn't run yet."))
+        print(f"Keep current: on, every {every} minutes. " + (f"Last run {last}." if last else "It hasn't run yet."))
+        if every > KEEP_MINUTES:
+            print(f"  `filesearch keep-current on` makes it every {KEEP_MINUTES}, which misses less.")
     else:
-        print("Keep current: off. `filesearch keep-current on` catches up every 30 minutes.")
+        print(f"Keep current: off. `filesearch keep-current on` catches up every {KEEP_MINUTES} minutes.")
     names = {VERB_PLACES[0]: "folders", VERB_PLACES[1]: "the inside of folders", VERB_PLACES[2]: "drives"}
     where = [names.get(p, p) for p in places]
     print("Right-click entry: " + ("on for " + ", ".join(where[:-1]) + (" and " if len(where) > 1 else "") + where[-1]
@@ -1772,7 +1867,7 @@ def _main(argv=None):
             elif rc:
                 print(text)
             elif a.action == "on":
-                print("Keep current is on. The index of C: catches up every 30 minutes while you are signed in.")
+                print(f"Keep current is on. The index of C: catches up every {KEEP_MINUTES} minutes while you are signed in.")
             else:
                 print("Keep current is off.")
             return 0 if (rc == 0 or a.action == "status") else 1
@@ -1823,6 +1918,10 @@ def _main(argv=None):
     if not a.terms:
         p.print_help()
         return 0
+    a.terms = [t for t in a.terms if t.strip()]
+    if not a.terms:   # an empty word is in every name on the drive
+        print("filesearch: that word is empty. Type part of a name, or * for everything.", file=sys.stderr)
+        return 2
     if a.in_folder:
         a.in_folder = norm_folder(a.in_folder)
         if not os.path.isdir(a.in_folder):
@@ -1864,7 +1963,8 @@ commands:
   filesearch info              the index's size and age, and what is switched on
   filesearch shell-install     add Ctrl+Alt+F and "Fast search here" to the right-click menu
   filesearch shell-uninstall   remove both again
-  filesearch keep-current on   catch up every 30 minutes (also off, status)
+  filesearch keep-current on   catch up every 5 minutes (also off, status)
+  filesearch catch-up          catch up now, and fill any gap in the index
 
 Paths go to stdout and the summary to stderr, so results can be piped or saved.
 """
@@ -1877,8 +1977,8 @@ COMMAND_HELP = {
     "shell-install": "Add the Ctrl+Alt+F shortcut and \"Fast search here\" to the right-click menu, "
                      "for your account only.",
     "shell-uninstall": "Remove the shortcut and the right-click entry.",
-    "catch-up": "Apply the change journal to the index and exit (what keep-current runs).",
-    "keep-current": "Catch the index up every 30 minutes while you are signed in, with a scheduled task.",
+    "catch-up": "Apply the change journal to the index, fill any gap in it, and exit (what keep-current runs).",
+    "keep-current": "Catch the index up every 5 minutes while you are signed in, with a scheduled task.",
 }
 
 

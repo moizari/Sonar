@@ -1105,12 +1105,20 @@ def read_meta(con):
 
 def snap_path(name):
     """A bare name like 'before' lives in the data folder as before.db.
-    Anything with a folder in it is used as given."""
-    if not os.path.splitext(name)[1]:
-        name += ".db"
+    Anything with a folder in it is used as given. A dot in a bare name is
+    part of it ('python 3.14'); one saved before that was so has no .db."""
     if os.path.dirname(name):
-        return os.path.abspath(name)
-    return os.path.join(DATA_DIR, name)
+        return os.path.abspath(name if os.path.splitext(name)[1] else name + ".db")
+    path = os.path.join(DATA_DIR, name)
+    if name.lower().endswith(".db") or ("." in name and os.path.isfile(path)):
+        return path
+    return path + ".db"
+
+
+def is_file_index(path):
+    """Whether this is where filesearch keeps its index of a drive."""
+    return re.fullmatch(r"files-[a-z]\.db", os.path.basename(path).lower()) is not None \
+        and os.path.normcase(os.path.dirname(path)) == os.path.normcase(os.path.abspath(DATA_DIR))
 
 
 def age_text(created):
@@ -1336,9 +1344,13 @@ def list_snapshots():
         return out
     for n in names:
         base, ext = os.path.splitext(n)
-        if ext.lower() != ".db" or re.fullmatch(r"files-[A-Za-z]", base):
-            continue
         path = os.path.join(DATA_DIR, n)
+        if ext.lower() != ".db":   # see snap_path
+            if ext.lower() in (".log", ".json", ".tmp") or not ext or not os.path.isfile(path):
+                continue
+            base = n
+        elif is_file_index(path):
+            continue
         try:
             meta = _read_snapshot_meta(path)
         except sqlite3.Error:
@@ -1479,6 +1491,9 @@ def _read_snapshot_meta(path):
 
 
 def cmd_search(args):
+    args.terms = [t for t in args.terms if t.strip()]
+    if not args.terms:   # an empty word is in every key
+        raise SystemExit("regsearch: that word is empty. Type part of a name or of a value.")
     roots = _roots(args)
     mode = "keys" if args.keys_only else "names" if args.names else "data"
     idx = snap_path(INDEX_NAME)
@@ -1537,6 +1552,8 @@ def cmd_snap(args):
     roots = _roots(args)
     folders = [] if args.no_files else expand_folders(DEFAULT_FOLDERS + (args.folder or []))
     path = snap_path(INDEX_NAME if args.cmd == "index" else args.file)
+    if is_file_index(path):
+        raise SystemExit(f"regsearch: filesearch keeps its index in {path}. Pick another name.")
     print(f"Saving {path}")
     print(f"  registry: {', '.join(root_path(*r) for r in roots)}")
     if folders:
@@ -1559,7 +1576,9 @@ def cmd_diff(args):
     else:
         meta = _read_snapshot_meta(old)
         base, ext = os.path.splitext(old)
-        new = base + "-now" + ext
+        # In the data folder a dot is part of the name (see snap_path); elsewhere the file keeps its type.
+        ours = os.path.dirname(old) == DATA_DIR and ext.lower() != ".db"
+        new = old + "-now.db" if ours else base + "-now" + ext
         print(f"Taking a new snapshot to compare with: {new}")
         write_snapshot(new, [parse_root(r) for r in meta["roots"]], meta.get("folders", []), jobs=args.jobs)
     t0 = time.perf_counter()

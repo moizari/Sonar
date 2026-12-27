@@ -34,6 +34,10 @@ class WindowCase(tf.IndexCase):
 
     def setUp(self):
         super().setUp()
+        self.dark, real = None, fw.windows_dark_mode   # what Windows is set to: its real setting when None
+        patch = mock.patch.object(fw, "windows_dark_mode", lambda: real() if self.dark is None else self.dark)
+        patch.start()
+        self.addCleanup(patch.stop)
         for name, value in (("db_path", lambda drive: self.db),
                             ("update", lambda con, drive: {"gap": None, "updated": 0, "removed": 0, "seconds": 0}),
                             ("look", lambda paths: [(1, 1.0)] * len(paths)),
@@ -45,11 +49,8 @@ class WindowCase(tf.IndexCase):
     def make(self, folder="C:\\", dark=None):
         root = tk.Tk()
         root.withdraw()
-        if dark is None:
-            app = fw.App(root, folder, folder[:2])
-        else:
-            with mock.patch.object(fw, "windows_dark_mode", return_value=dark):
-                app = fw.App(root, folder, folder[:2])
+        self.dark = dark
+        app = fw.App(root, folder, folder[:2])
         self.addCleanup(lambda: app.closed or app.close())
         return app
 
@@ -94,7 +95,7 @@ class TabTests(WindowCase):
             with self.subTest(dark=dark):
                 app = self.make(dark=dark)
                 app.tabs.paint(820)
-                self.assertEqual([t for t in texts(app.tabs) if t], ["Files", "Registry", "Clean room"])
+                self.assertEqual([t for t in texts(app.tabs) if t], ["Files", "Registry", "Clean room", "Squid ink" if dark else "Lagoon"])
                 for name, _ in fw.TABS:
                     self.assertTrue(app.tabs.find_withtag("tab-" + name))
                 app.close()
@@ -105,6 +106,203 @@ class TabTests(WindowCase):
         with mock.patch.object(app, "open_selected") as files_open:
             app.on_key("open")
         files_open.assert_not_called()
+
+
+class ClickCase(WindowCase):
+    """A window on the screen, pressed with real mouse events: calling a
+    handler straight away would miss a click that reaches the wrong button."""
+
+    def show(self, folder="C:\\", dark=None):
+        app = self.make(folder, dark)
+        app.list.motion = False
+        app.root.geometry("900x560+0+0")
+        app.root.deiconify()
+        app.begin()
+        self.wait(app, lambda: app.ready and app.header.winfo_width() > 600)
+        return app
+
+    def click(self, canvas, tag, button=1):
+        x1, y1, x2, y2 = canvas.bbox(tag)
+        self.click_at(canvas, (x1 + x2) // 2, (y1 + y2) // 2, button)
+
+    def click_at(self, canvas, x, y, button=1):
+        canvas.event_generate("<Motion>", x=x, y=y)
+        canvas.event_generate(f"<ButtonPress-{button}>", x=x, y=y)
+        canvas.update_idletasks()
+        canvas.event_generate(f"<ButtonRelease-{button}>", x=x, y=y)
+        canvas.update()
+
+    def pick(self, app, label):
+        m = app.popup
+        i = next(i for i, r in enumerate(m.rows) if r.get("label", r.get("drive")) == label)
+        self.click_at(m, 40, int(m.pad + (i - m.first + 0.5) * m.row_h))
+
+
+class MenuTests(ClickCase):
+    def labels(self, app):
+        return [r.get("label", r.get("drive")) for r in app.popup.rows] if app.popup else None
+
+    ORDER = [label for _, label in fw.CHOICES["sort"]]
+
+    def test_each_button_opens_its_own_menu_and_only_that(self):
+        app = self.show()
+        self.click(app.header, "sort")
+        self.assertEqual(self.labels(app), self.ORDER)
+        self.click(app.header, "kind")          # one click goes from one menu to the next
+        self.assertEqual(self.labels(app), [label for _, label in fw.CHOICES["kind"]])
+        self.click(app.header, "whole")
+        self.assertEqual(self.labels(app), ["C:", "D:", "E:", "F:"])
+        self.click(app.header, "how")
+        self.assertEqual(self.labels(app), [label for _, label in fw.CHOICES["how"]])
+        menus = [w for w in app.root.winfo_children() if isinstance(w, fw.Popup)]
+        self.assertEqual(len(menus), 1)
+
+    def test_the_arrow_of_all_of_c_opens_the_drives_and_closes_them(self):
+        app = self.show()
+        self.click(app.header, "drives")
+        self.assertEqual(self.labels(app), ["C:", "D:", "E:", "F:"])
+        self.click(app.header, "drives")
+        self.assertIsNone(app.popup)
+
+    def test_a_button_pressed_again_closes_its_menu(self):
+        app = self.show()
+        self.click(app.header, "sort")
+        self.click(app.header, "sort")
+        self.assertIsNone(app.popup)
+
+    def test_the_options_leave_the_folder_chosen(self):
+        app = self.show("C:\\Windows")
+        self.assertTrue(app.only_here.on)
+        self.click(app.header, "sort")
+        self.pick(app, "By name")
+        self.assertTrue(app.only_here.on)
+        self.assertEqual(app.sort, "name")
+        self.click(app.header, "whole")          # from the folder, the first press widens the search...
+        self.assertFalse(app.only_here.on)
+        self.assertIsNone(app.popup)
+        self.click(app.header, "whole")          # ...and the next one offers the other drives
+        self.assertEqual(self.labels(app), ["C:", "D:", "E:", "F:"])
+
+    def test_the_search_box_opens_nothing_and_a_click_elsewhere_closes(self):
+        app = self.show()
+        self.click_at(app.header, 30, 30)
+        self.assertIsNone(app.popup)
+        self.click(app.header, "sort")
+        self.click_at(app.footer, 5, 5)
+        self.assertIsNone(app.popup)
+
+    def test_picking_ticks_the_choice_and_closes(self):
+        app = self.show()
+        self.click(app.header, "sort")
+        self.assertEqual([r["label"] for r in app.popup.rows if r["on"]], ["Best match first"])
+        self.pick(app, "Newest first")
+        self.assertIsNone(app.popup)
+        self.assertEqual(app.sort, "date")
+        self.assertIn("Newest first", texts(app.header))
+        self.click(app.header, "sort")
+        self.assertEqual([r["label"] for r in app.popup.rows if r["on"]], ["Newest first"])
+
+    def test_the_keys_work_a_menu(self):
+        app = self.show()
+        self.click(app.header, "sort")
+        app.on_key("down")
+        app.on_key("open")
+        self.assertEqual((app.sort, app.popup), ("name", None))
+        app.query.set("readme")
+        self.click(app.header, "sort")
+        app.on_key("escape")
+        self.assertIsNone(app.popup)
+        self.assertEqual(app.query.get(), "readme")     # Esc closed the menu, and nothing more
+
+    def test_typing_another_tab_or_another_program_closes_a_menu(self):
+        app = self.show()
+        for away in (lambda: app.query.set("rea"), lambda: app.show_tab("registry"), app.left):
+            app.show_tab("files")
+            app.root.update()
+            self.click(app.header, "sort")
+            self.assertIsNotNone(app.popup)
+            with mock.patch.object(app.root, "focus_displayof", return_value=None):
+                away()
+                app.root.update()
+            self.assertIsNone(app.popup)
+
+    def test_a_menu_stays_inside_the_window(self):
+        app = self.show()
+        rows = [fw.menu_row(f"snapshot {i}", lambda: None) for i in range(60)]
+        app.context(rows, mock.Mock(x_root=app.root.winfo_rootx() + 890, y_root=app.root.winfo_rooty() + 550))
+        app.root.update()
+        m = app.popup
+        self.assertGreaterEqual(m.winfo_x(), 0)
+        self.assertGreaterEqual(m.winfo_y(), 0)
+        self.assertLessEqual(m.winfo_x() + m.winfo_width(), app.root.winfo_width())
+        self.assertLessEqual(m.winfo_y() + m.winfo_height(), app.root.winfo_height())
+        for _ in range(59):                       # what does not fit is reached by scrolling
+            app.on_key("down")
+        self.assertEqual(m.hover, m.first + m.shown_rows() - 1)
+        self.assertIn(m.rows[m.hover]["label"], texts(m))
+
+    def test_a_row_that_cannot_be_picked_is_passed_over(self):
+        app, picked = self.show(), []
+        rows = [fw.menu_row("Off", lambda: picked.append("off"), off=True), fw.menu_row("On", lambda: picked.append("on"))]
+        app.context(rows, mock.Mock(x_root=app.root.winfo_rootx() + 50, y_root=app.root.winfo_rooty() + 50))
+        app.root.update()
+        self.pick(app, "Off")
+        self.assertIsNotNone(app.popup)
+        app.on_key("down")
+        app.on_key("open")
+        self.assertEqual(picked, ["on"])
+
+    def test_the_button_under_the_pointer_and_the_open_one_look_it(self):
+        app = self.show(dark=True)
+        plain = app.header.itemcget(app.header.find_withtag("sort")[0], "fill")
+        x1, y1, x2, y2 = app.header.bbox("sort")
+        app.header.event_generate("<Motion>", x=(x1 + x2) // 2, y=(y1 + y2) // 2)
+        self.assertNotEqual(app.header.itemcget(app.header.find_withtag("sort")[0], "fill"), plain)
+        self.assertEqual(app.header.cget("cursor"), "hand2")
+        app.header.event_generate("<Leave>")
+        self.assertEqual(app.header.itemcget(app.header.find_withtag("sort")[0], "fill"), plain)
+
+    def test_menus_draw_in_both_themes(self):
+        for dark in (True, False):
+            with self.subTest(dark=dark):
+                app = self.make(dark=dark)
+                app.context([fw.menu_row("Copy path", lambda: None, keys="Ctrl+Shift+C"),
+                             fw.menu_row("D:", lambda: None, on=True, sub="Data"),
+                             fw.menu_row("E:", lambda: None, off=True)], mock.Mock(x_root=9, y_root=9))
+                app.popup.paint(300)
+                self.assertTrue({"Copy path", "Shift", "D:", "Data", "E:"} <= set(texts(app.popup)))
+                app.close()
+
+    def test_no_menu_is_a_plain_windows_one(self):
+        for name in ("filesearch_window.py", "regsearch_window.py", "cleanroom_window.py"):
+            with open(os.path.join(os.path.dirname(fw.__file__), name), encoding="utf-8") as f:
+                self.assertNotIn("tk.Menu(", f.read(), name)
+
+    def test_the_registry_tab_uses_the_same_menus(self):
+        app = self.show()
+        app.show_tab("registry")
+        app.root.update()
+        page = app.pages["registry"]
+        self.click(page.header, "how")
+        self.assertEqual(self.labels(app), [label for _, label in fw.CHOICES["how"]])
+        self.pick(app, "Every word")
+        self.assertEqual(page.how, "all")
+        self.click(page.header, "roots")
+        self.assertTrue(app.popup.rows[0]["on"])
+        self.assertTrue({r["label"] for r in app.popup.rows} <= set(texts(app.popup)))   # none cut short
+        page.snaps.set_items([])
+        app.close_popup()
+
+    def test_the_clean_room_drives_use_the_same_menu(self):
+        app = self.show()
+        app.show_tab("cleanroom")
+        app.root.update()
+        page = app.pages["cleanroom"]
+        self.click(page.bar, "drive")
+        self.assertEqual([(r["label"], r["on"], r["off"]) for r in app.popup.rows],
+                         [("C:", True, True), ("D:", False, False), ("E:", False, True), ("F:", False, True)])
+        self.pick(app, "D:")
+        self.assertEqual(page.drives, ["C:", "D:"])
 
 
 class DriveTests(WindowCase):
@@ -122,7 +320,7 @@ class DriveTests(WindowCase):
     def test_the_drive_menu_lists_every_local_drive(self):
         app = self.make("C:\\Windows")
         app.open_drives()
-        rows = app.drive_menu.rows
+        rows = app.popup.rows
         self.assertEqual([r["drive"] for r in rows], ["C:", "D:", "E:", "F:"])
         self.assertEqual([r["end"] for r in rows], ["Searching", "Build index", "", ""])
         self.assertEqual([r["off"] for r in rows], [False, False, True, True])
@@ -133,11 +331,11 @@ class DriveTests(WindowCase):
         self.assertEqual(rows[3]["sub"], "Locked with BitLocker")
         self.assertTrue(rows[0]["sub"].startswith("NTFS · "))
         for dark in (True, False):
-            app.th = fw.THEMES["dark" if dark else "light"]
-            app.drive_menu.paint(400)
-            self.assertIn("Build index", texts(app.drive_menu))
-        app.close_drives()
-        self.assertIsNone(app.drive_menu)
+            app.set_mode("dark" if dark else "light")
+            app.popup.paint(400)
+            self.assertIn("Build index", texts(app.popup))
+        app.close_popup()
+        self.assertIsNone(app.popup)
 
     def test_a_drive_without_an_index_offers_to_build_one(self):
         app = self.make("C:\\Windows")
@@ -169,7 +367,7 @@ class DriveTests(WindowCase):
         self.assertEqual(app.list.body, "F: is locked with BitLocker. Unlock it to search it.")
         self.assertEqual(app.footer.text, "F: is locked")
         for dark in (True, False):
-            app.list.th = fw.THEMES["dark" if dark else "light"]
+            app.set_mode("dark" if dark else "light")
             app.list.paint(680, 420)
             self.assertIn("Sonar can't search F:", texts(app.list))
 

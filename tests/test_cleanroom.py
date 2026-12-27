@@ -472,6 +472,24 @@ class CommandTests(unittest.TestCase):
                 r = subprocess.run(cr.resolve_command([bat] + args), capture_output=True, text=True)
                 self.assertEqual(r.stdout.strip(), repr(args), r.stderr)
 
+    def test_a_program_is_found_where_the_command_runs(self):
+        """The window records in a folder of its own choosing, not in the one Sonar was started from."""
+        with open(os.path.join(self.tmp, "zz-setup.cmd"), "w") as f:
+            f.write("@echo ran\n")
+        for name in ("zz-setup.cmd", "zz-setup", r".\zz-setup.cmd"):
+            with self.subTest(name=name):
+                self.assertIsNone(cr.find_program(name, os.path.dirname(self.tmp)))
+                r = subprocess.run(cr.resolve_command([name], self.tmp), capture_output=True, text=True)
+                self.assertEqual(r.stdout.strip(), "ran", r.stderr)
+
+    def test_a_missing_program_is_said_before_windows_asks(self):
+        out = io.StringIO()
+        with mock.patch.object(cr, "record") as record, self.assertRaises(SystemExit) as e, \
+                contextlib.redirect_stdout(out):
+            cr.main(["run", "--", "zz-no-such-program", "x"])
+        self.assertIn("zz-no-such-program", str(e.exception))
+        record.assert_not_called()
+
     def test_the_command_process_is_noted_before_it_runs(self):
         # If this window closes mid-run, the helper still knows which process tree to record.
         p = cr.start_command([sys.executable, "-c", "pass"], self.tmp)

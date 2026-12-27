@@ -348,6 +348,7 @@ class CleanroomRunTests(CleanroomCase):
                 mock.patch.object(cr, "kernel32", kernel), mock.patch.object(cr, "ntdll", mock.MagicMock()), \
                 mock.patch.object(cr, "job_active", lambda job: next(counts)), \
                 mock.patch.object(cr, "is_admin", return_value=admin), \
+                mock.patch.object(cr, "missing_program", return_value=None), \
                 mock.patch.object(fs, "journal_position", return_value=(1, 2)):
             text = run(cr.main, argv or ["run", "--", "pip", "install", "spandrel"])
         done = os.path.join(sd, "done.json")
