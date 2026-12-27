@@ -45,6 +45,7 @@ import winreg
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
+import hivefile  # noqa: E402
 import regsearch as rs  # noqa: E402
 
 SESSIONS = os.path.join(rs.DATA_DIR, "cleanroom")
@@ -71,8 +72,15 @@ kernel32.GetFinalPathNameByHandleW.restype = wt.DWORD
 kernel32.GetFinalPathNameByHandleW.argtypes = [wt.HANDLE, wt.LPWSTR, wt.DWORD, wt.DWORD]
 INVALID_HANDLE = wt.HANDLE(-1).value
 ntdll.NtResumeProcess.argtypes = [wt.HANDLE]
-advapi32.RegLoadAppKeyW.argtypes = [wt.LPCWSTR, ctypes.POINTER(wt.HKEY), wt.DWORD, wt.DWORD, wt.DWORD]
-advapi32.RegCloseKey.argtypes = [wt.HKEY]
+advapi32.RegSaveKeyExW.argtypes = [wt.HKEY, wt.LPCWSTR, ctypes.c_void_p, wt.DWORD]
+advapi32.OpenProcessToken.argtypes = [wt.HANDLE, wt.DWORD, ctypes.POINTER(wt.HANDLE)]
+advapi32.LookupPrivilegeValueW.argtypes = [wt.LPCWSTR, wt.LPCWSTR, ctypes.c_void_p]
+advapi32.AdjustTokenPrivileges.argtypes = [wt.HANDLE, wt.BOOL, ctypes.c_void_p, wt.DWORD, ctypes.c_void_p,
+                                           ctypes.c_void_p]
+advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW.argtypes = [
+    wt.LPCWSTR, wt.DWORD, ctypes.POINTER(ctypes.c_void_p), ctypes.c_void_p]
+kernel32.GetCurrentProcess.restype = wt.HANDLE
+kernel32.LocalFree.argtypes = [ctypes.c_void_p]
 
 
 # --------------------------------------------------------------------------
@@ -210,6 +218,16 @@ def _made_before(path, t):
     return getattr(st, "st_birthtime", st.st_ctime) < t
 
 
+def file_id(path):
+    """The number the drive knows a file or folder by, None if it is not
+    there. It stays the same when the file is renamed or moved on its drive,
+    and is the same in a shadow copy."""
+    try:
+        return os.lstat(path).st_ino or None
+    except OSError:
+        return None
+
+
 def enc_value(typ, data):
     """A registry value as JSON: [type, data] with bytes as {'b64': ...}."""
     if isinstance(data, (bytes, bytearray)):
@@ -267,11 +285,11 @@ def current_sid():
     return out.strip().split(",")[-1].strip('"')
 
 
-HIVE_FILES = {
-    "NTUSER": lambda: os.path.join(os.environ["USERPROFILE"], "NTUSER.DAT"),
-    "USRCLASS": lambda: os.path.join(os.environ["LOCALAPPDATA"], "Microsoft", "Windows", "UsrClass.dat"),
-    "SOFTWARE": lambda: os.path.join(os.environ["SystemRoot"], "System32", "config", "SOFTWARE"),
-    "SYSTEM": lambda: os.path.join(os.environ["SystemRoot"], "System32", "config", "SYSTEM"),
+HIVES = {
+    "NTUSER": (winreg.HKEY_CURRENT_USER, ""),
+    "USRCLASS": (winreg.HKEY_CURRENT_USER, "Software\\Classes"),
+    "SOFTWARE": (winreg.HKEY_LOCAL_MACHINE, "SOFTWARE"),
+    "SYSTEM": (winreg.HKEY_LOCAL_MACHINE, "SYSTEM"),
 }
 
 
@@ -336,7 +354,7 @@ def split_display_key(key):
 
 
 # --------------------------------------------------------------------------
-# Registry reading (live, and from a hive file copied out of the shadow copy)
+# Registry reading (live, and as it was just before the command ran)
 # --------------------------------------------------------------------------
 
 READ = winreg.KEY_READ | winreg.KEY_WOW64_64KEY
@@ -373,40 +391,68 @@ def live_reader(key):
     return read_key(root, sub)
 
 
-class ShadowHives:
-    """Reads registry keys as they were in the shadow copy. Each hive file
-    (with its .LOG1/.LOG2) is copied out of the shadow copy into the session
-    folder and opened as a private app hive (RegLoadAppKey), read-only."""
+def _use_backup_right():
+    """An administrator may copy any registry key, once this process asks to."""
+    class Right(ctypes.Structure):
+        _fields_ = [("count", wt.DWORD), ("luid", wt.DWORD * 2), ("attributes", wt.DWORD)]
 
-    def __init__(self, shadow_root, workdir):
-        self.shadow_root = shadow_root  # '\\\\?\\GLOBALROOT\\Device\\HarddiskVolumeShadowCopyN' for C:
-        self.workdir = workdir
-        self.handles = {}
+    token, right = wt.HANDLE(), Right(1, (0, 0), 2)  # SE_PRIVILEGE_ENABLED
+    if not advapi32.OpenProcessToken(kernel32.GetCurrentProcess(), 0x28, ctypes.byref(token)):  # ADJUST | QUERY
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        if not advapi32.LookupPrivilegeValueW(None, "SeBackupPrivilege", ctypes.addressof(right) + Right.luid.offset) \
+                or not advapi32.AdjustTokenPrivileges(token, False, ctypes.byref(right), 0, None, None) \
+                or ctypes.get_last_error():  # it also succeeds when the right was not there to turn on
+            raise ctypes.WinError(ctypes.get_last_error())
+    finally:
+        kernel32.CloseHandle(token)
 
-    def _hive(self, hive_id):
-        if hive_id in self.handles:
-            return self.handles[hive_id]
-        live = HIVE_FILES[hive_id]()
-        os.makedirs(self.workdir, exist_ok=True)
-        dst = os.path.join(self.workdir, hive_id + ".hive")
-        for suffix in ("", ".LOG1", ".LOG2"):
-            src = self.shadow_root + live[2:] + suffix
-            if os.path.exists(src):
-                shutil.copyfile(src, dst + suffix)
-        h = wt.HKEY()
-        rc = advapi32.RegLoadAppKeyW(dst, ctypes.byref(h), winreg.KEY_READ, 0, 0)
-        if rc:
-            raise OSError(rc, f"could not open the {hive_id} hive from the shadow copy (error {rc})")
-        self.handles[hive_id] = h.value
-        return h.value
+
+def save_hives(folder):
+    """Copy the registry as it is this moment into folder (administrator only).
+    The hive files on disk, and so in the shadow copy, can be older: Windows
+    writes recent changes to them later, and flushing a key does not make it.
+    Only administrators can open the copies, so the command can't change them.
+    A hive that can't be copied is noted in the helper's log, and changes in it
+    are then listed as ones that can't be undone."""
+    class Attributes(ctypes.Structure):
+        _fields_ = [("size", wt.DWORD), ("descriptor", ctypes.c_void_p), ("inherit", wt.BOOL)]
+
+    os.makedirs(folder, exist_ok=True)
+    _use_backup_right()
+    sd = ctypes.c_void_p()
+    if not advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW("D:P(A;;FA;;;BA)(A;;FA;;;SY)", 1,
+                                                                         ctypes.byref(sd), None):
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        attributes = Attributes(ctypes.sizeof(Attributes), sd, False)
+        for hive_id, (root, sub) in HIVES.items():
+            with winreg.OpenKeyEx(root, sub, 0, READ) as h:
+                rc = advapi32.RegSaveKeyExW(int(h), os.path.join(folder, hive_id + ".hive"),
+                                            ctypes.byref(attributes), 2)  # REG_LATEST_FORMAT
+            if rc:
+                print(f"could not copy the {hive_id} hive: {ctypes.FormatError(rc)}", flush=True)
+    finally:
+        kernel32.LocalFree(sd)
+
+
+class SavedHives:
+    """Reads registry keys as they were when save_hives copied them."""
+
+    def __init__(self, folder):
+        self.folder, self.files = folder, {}
 
     def read(self, hive_id, sub):
-        return read_key(self._hive(hive_id), sub)
+        """As read_key: a key's values and subkeys, or None if it was not there."""
+        if hive_id not in self.files:
+            self.files[hive_id] = hivefile.HiveFile(os.path.join(self.folder, hive_id + ".hive"))
+        key = self.files[hive_id].read(sub)
+        return key and {"values": {name: enc_value(*v) for name, v in key[0].items()}, "subkeys": key[1]}
 
     def close(self):
-        for h in self.handles.values():
-            advapi32.RegCloseKey(h)
-        self.handles = {}
+        for f in self.files.values():
+            f.close()
+        self.files = {}
 
 
 # --------------------------------------------------------------------------
@@ -419,21 +465,6 @@ def powershell(script):
     if r.returncode:
         raise RuntimeError((r.stderr or r.stdout).strip())
     return r.stdout.strip()
-
-
-def flush_hives():
-    """Windows keeps recent registry changes in memory and writes them to the
-    hive files (and their logs) later. A shadow copy taken before that write
-    holds an older registry, so the before-state would be wrong (a key changed
-    2 s before the shadow copy read back with its older value). Flushing every
-    hive the clean room restores fixes it."""
-    for root, sub in ((winreg.HKEY_CURRENT_USER, ""), (winreg.HKEY_CURRENT_USER, "Software\\Classes"),
-                      (winreg.HKEY_LOCAL_MACHINE, "SOFTWARE"), (winreg.HKEY_LOCAL_MACHINE, "SYSTEM")):
-        try:
-            with winreg.OpenKeyEx(root, sub, 0, winreg.KEY_READ) as h:
-                winreg.FlushKey(h)
-        except OSError as e:
-            print(f"could not flush {sub or 'HKCU'}: {e}", flush=True)
 
 
 def create_shadow(drive):
@@ -633,7 +664,7 @@ def classify_files(cands, shadow_of, progress=None, started=None):
     started (the session's start time), nothing made before it can count as
     created, so undo never deletes it. Returns (changes, unsupported); a
     change seen at another path than where it really is also has "real"."""
-    found, unsupported = {}, []
+    found, unsupported, old = {}, [], []
 
     def add(change):
         # one file seen by two names (through a link and where it is) is one change
@@ -641,9 +672,10 @@ def classify_files(cands, shadow_of, progress=None, started=None):
 
     for c in cands.values():
         try:
-            _classify_one(c, shadow_of, add, unsupported, started)
+            _classify_one(c, shadow_of, add, unsupported, started, old)
         except OSError as e:
             unsupported.append({"path": c["path"], "reason": f"could not compare it ({e.strerror or e})"})
+    _classify_renamed(old, found, shadow_of, add, unsupported, started)
     changes = sorted(found.values(), key=lambda c: rs._pathkey(c["path"]))
     return changes, unsupported
 
@@ -673,8 +705,36 @@ MADE_BEFORE = ("made before the session started, though the shadow copy does not
 ERROR_INVALID_NAME = 123
 
 
-def _classify_one(c, shadow_of, add, unsupported, started=None):
-    """Compare one touched path with the shadow copy; append what changed."""
+def _classify_renamed(old, found, shadow_of, add, unsupported, started):
+    """The paths in old were made before the session, but the shadow copy does
+    not have them. One that is a file or folder the session took away
+    elsewhere was renamed: undo brings the old name back from the shadow
+    copy, so the new one can go. Any other is left alone and listed."""
+    if not old:
+        return
+    gone = {file_id(shadow_of(c.get("real") or c["path"])) for c in found.values() if c["change"] == "deleted"}
+    gone.discard(None)
+    seen = set()
+    for p in old:
+        renamed_folder = os.path.isdir(p) and not is_link(p) and file_id(p) in gone
+        for q in [p, *(_walk_all(p) if renamed_folder else ())]:
+            if q.lower() in seen:
+                continue
+            seen.add(q.lower())
+            after = fingerprint(q)
+            if after is None:
+                continue
+            if file_id(q) in gone or not _made_before(q, started - 2):
+                real = real_path(q)
+                add({"path": q, **({"real": real} if real != q else {}), "change": "created", "dir": after["dir"],
+                     "before": None, "after": after})
+            else:
+                unsupported.append({"path": q, "reason": MADE_BEFORE})
+
+
+def _classify_one(c, shadow_of, add, unsupported, started, old):
+    """Compare one touched path with the shadow copy; append what changed.
+    What was made before the session goes to old (see _classify_renamed)."""
     p = c["path"]
     try:
         after = fingerprint(p)
@@ -693,7 +753,7 @@ def _classify_one(c, shadow_of, add, unsupported, started=None):
 
     def made_before(q):
         if started is not None and _made_before(q, started - 2):
-            unsupported.append({"path": q, "reason": MADE_BEFORE})
+            old.append(q)
             return True
         return False
 
@@ -776,8 +836,9 @@ def _vget(values, name):
 def classify_registry(col, before, after, unsupported=None):
     """before(hive, sub) and after(display) return read_key() dicts or None.
     A key that can't be read (no access, say) is left out of the record and
-    listed in unsupported, rather than ending the whole recording."""
-    changes = []
+    listed in unsupported, rather than ending the whole recording. So is a new
+    key the trace did not see the command make: undo must never delete it."""
+    changes, unseen = [], []
     bad = {}
     whole = set()
     keys = {}
@@ -786,6 +847,7 @@ def classify_registry(col, before, after, unsupported=None):
             keys[k] = m
     for (k, _vn), (disp, hive, sub, _n) in col.values.items():
         keys.setdefault(k, (disp, hive, sub))
+    values = dict(col.values)
     cache_b, cache_a = {}, {}
 
     def b(m):
@@ -812,7 +874,10 @@ def classify_registry(col, before, after, unsupported=None):
         if pair is None:
             continue
         bk, ak = pair
-        if bk is None and ak is not None:
+        if bk is None and ak is not None and k not in col.keys_created:
+            unseen.append(m[0])
+            whole.add(k)
+        elif bk is None and ak is not None:
             changes.append({"key": m[0], "value": None, "change": "key created", "before": None,
                             "after": {"values": sorted(ak["values"]), "subkeys": ak["subkeys"]}})
             whole.add(k)
@@ -820,7 +885,10 @@ def classify_registry(col, before, after, unsupported=None):
             changes.append({"key": m[0], "value": None, "change": "key deleted", "after": None,
                             "before": {"values": bk["values"]}})
             whole.add(k)
-    for (k, _vn), (disp, _hive, _sub, name) in col.values.items():
+        elif bk is not None and k in col.keys_deleted:  # and made again: its values went with it, unnamed in the trace
+            for name in [*bk["values"], *ak["values"]]:
+                values.setdefault((k, name.lower()), (*m, name))
+    for (k, _vn), (disp, _hive, _sub, name) in values.items():
         if k in whole:
             continue
         pair = both(keys[k])
@@ -836,6 +904,9 @@ def classify_registry(col, before, after, unsupported=None):
         kind = "value added" if bv is None else "value deleted" if av is None else "value changed"
         changes.append({"key": disp, "value": name, "change": kind, "before": bv, "after": av})
     if unsupported is not None:
+        for key in sorted(unseen):
+            unsupported.append({"path": key, "reason": "not in the registry before the command ran, but the command "
+                                                       "was not seen to make it, so it is left alone"})
         for key, e in sorted(bad.items()):
             unsupported.append({"path": key, "reason": f"could not read this key, so it is not in the record "
                                                        f"({getattr(e, 'strerror', None) or e})"})
@@ -1045,13 +1116,15 @@ def helper_record(sd):
     etl = os.path.join(sd, "trace.etl")
     shadows, tracing = {}, False
     try:
-        flush_hives()
         for drive in cfg["drives"]:
             print(f"shadow copy of {drive}...", flush=True)
             t = time.time()
             shadows[drive] = create_shadow(drive)
             print(f"  {shadows[drive]} in {time.time() - t:.1f} s", flush=True)
         write_json(os.path.join(sd, "shadows.json"), shadows)
+        t = time.time()
+        save_hives(os.path.join(sd, "hives"))
+        print(f"copied the registry in {time.time() - t:.1f} s", flush=True)
         start_trace(trace_name, etl, sd)
         tracing = True
         write_json(os.path.join(sd, "ready.json"), {"started": time.time(), "helper_pid": os.getpid()})
@@ -1079,6 +1152,7 @@ def helper_record(sd):
                 delete_shadow(s["id"])
             except Exception:
                 pass
+        shutil.rmtree(os.path.join(sd, "hives"), ignore_errors=True)
         write_json(os.path.join(sd, "result.json"), {"ok": False, "error": f"{type(e).__name__}: {e}"})
 
 
@@ -1089,18 +1163,11 @@ def analyze(sd, cfg, info, shadows, etl):
     reader = etw.EtlReader(etl).read(col.on_event)
     t_read = time.time() - t0
     files, unsupported = classify_files(col.files, shadow_path_fn(shadows), started=cfg["started"])
-    hives = ShadowHives(shadows["C:"]["device"], os.path.join(sd, "hives")) if "C:" in shadows else None
-
-    def before(hive, sub):
-        if hives is None:
-            raise RuntimeError("no shadow copy of C:, so registry before-state is unknown")
-        return hives.read(hive, sub)
-
+    hives = SavedHives(os.path.join(sd, "hives"))
     try:
-        registry = classify_registry(col, before, live_reader, unsupported)
+        registry = classify_registry(col, hives.read, live_reader, unsupported)
     finally:
-        if hives:
-            hives.close()
+        hives.close()
         shutil.rmtree(os.path.join(sd, "hives"), ignore_errors=True)
     for k in sorted(col.other_registry):
         unsupported.append({"path": k, "reason": "registry hive this tool cannot restore"})
@@ -1762,6 +1829,10 @@ def cmd_undo(args):
         print(f"  note: {r['what']}: {r['note']}")
     for r in bad:
         print(f"  FAILED: {r['what']}: {r['error']}")
+    left = len(session.get("unsupported") or [])
+    if left:
+        print(f"{left} more can't be undone and {'was' if left == 1 else 'were'} left alone. "
+              f"`cleanroom show {session['id']}` lists {'it' if left == 1 else 'them'}.")
     if not bad:
         print("Shadow copy deleted." if not args.keep_shadow else "Shadow copy kept (--keep-shadow).")
     print()

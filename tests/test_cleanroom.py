@@ -1,7 +1,8 @@
 """Tests for cleanroom's logic. Run from the repo root:  python -m unittest discover tests
 
 Nothing here needs administrator rights or touches the real registry: the
-"shadow copy" is a temp folder and the registry is a dict.
+"shadow copy" is a temp folder and the registry is a dict. The one exception
+runs only as administrator, and makes and removes a key of its own.
 """
 
 import contextlib
@@ -13,6 +14,7 @@ import sys
 import tempfile
 import time
 import unittest
+import winreg
 from unittest import mock
 
 SRC = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "src")
@@ -289,6 +291,47 @@ class EndToEndLogicTests(unittest.TestCase):
         self.assertEqual(files, [])
         self.assertEqual([u["path"] for u in unsupported], [made])
 
+    def test_something_renamed_goes_back_to_its_old_name(self):
+        """A renamed file or folder keeps its creation time, so by that alone it
+        was there before. Its number on the disk says which one it was."""
+        os.makedirs(os.path.join(self.shadow, "pkg"))
+        with open(os.path.join(self.shadow, "pkg", "old.py"), "w") as f:
+            f.write("old")
+        shutil.copytree(os.path.join(self.shadow, "pkg"), self.L("renamed"))
+        shutil.copy2(os.path.join(self.shadow, "del.txt"), self.L("moved.txt"))
+        for name in (r"renamed\added.py", "from elsewhere.txt"):
+            with open(self.L(name), "w") as f:
+                f.write("x")
+        same = {os.path.join(self.shadow, "del.txt"): 1, self.L("moved.txt"): 1, os.path.join(self.shadow, "pkg"): 2,
+                self.L("renamed"): 2, os.path.join(self.shadow, "pkg", "old.py"): 3, self.L(r"renamed\old.py"): 3}
+        cands = {self.L(n).lower(): {"path": self.L(n), "write": True, "dir": n in ("pkg", "renamed")}
+                 for n in ("moved.txt", "del.txt", "renamed", "pkg", "from elsewhere.txt")}
+        new = {self.L(r"renamed\added.py")}
+        with mock.patch.object(cr, "file_id", lambda p: same.get(p)), \
+                mock.patch.object(cr, "_made_before", lambda p, t: p not in new):
+            files, unsupported = cr.classify_files(cands, self.shadow_of, started=time.time())
+        self.assertEqual([os.path.basename(u["path"]) for u in unsupported], ["from elsewhere.txt"])
+        got = sorted((os.path.relpath(c["path"], self.live), c["change"]) for c in files)
+        self.assertEqual(got, [("del.txt", "deleted"), ("moved.txt", "created"), ("pkg", "deleted"),
+                               (r"pkg\old.py", "deleted"), ("renamed", "created"), (r"renamed\added.py", "created"),
+                               (r"renamed\old.py", "created")])
+        s = {"id": "m", "files": files, "registry": []}
+        res = cr.execute_plan(cr.build_plan(s, reg_now=FakeReg({}).read), s, os.path.join(self.tmp, "session"),
+                              self.shadow_of, FakeReg({}))
+        self.assertTrue(all(r["ok"] for r in res), res)
+        self.assertEqual([os.path.exists(self.L(n)) for n in ("moved.txt", "renamed", "from elsewhere.txt")],
+                         [False, False, True])
+        for name, text in (("del.txt", "bye"), (r"pkg\old.py", "old")):
+            with open(self.L(name)) as f:
+                self.assertEqual(f.read(), text)
+
+    def test_a_file_keeps_its_number_when_renamed(self):
+        n = cr.file_id(self.L("keep.txt"))
+        self.assertTrue(n)
+        os.rename(self.L("keep.txt"), self.L("kept.txt"))
+        self.assertEqual(cr.file_id(self.L("kept.txt")), n)
+        self.assertIsNone(cr.file_id(self.L("keep.txt")))
+
     def test_a_name_windows_refuses_is_not_a_change(self):
         # cmd.exe looks up a quoted program name with its quotes still on, and the trace sees it.
         odd = self.L('"C:\\Tools\\tool.cmd"')
@@ -419,6 +462,53 @@ class RegistryLogicTests(unittest.TestCase):
         problems, checked, _ = cr.verify(s, reg_now=after.read, places=[])
         self.assertEqual((problems, checked), ([], 6))
 
+
+    def test_a_key_the_command_was_not_seen_to_make_is_never_deleted(self):
+        """The old registry can lack a key that was there. Undo once deleted
+        such a key with everything in it."""
+        col = cr.TraceCollector(1, 0, DEV, SID)
+        col.values[(r"hkcu\software\app", "v")] = (r"HKCU\Software\App", "NTUSER", r"Software\App", "v")
+        after = FakeReg({r"HKCU\Software\App": {"values": {"v": cr.enc_value(SZ, "new"), "mine": cr.enc_value(SZ, "1")}}})
+        unsupported = []
+        self.assertEqual(cr.classify_registry(col, lambda hive, sub: None, after.read, unsupported), [])
+        self.assertEqual([u["path"] for u in unsupported], [r"HKCU\Software\App"])
+
+    def test_a_key_deleted_and_made_again_gets_all_its_values_back(self):
+        """Deleting a key takes its values with it, and the trace names only the key."""
+        key, sub = r"HKCU\Software\App", r"Software\App"
+        before = FakeReg({key: {"values": {"lost": cr.enc_value(SZ, "1"), "same": cr.enc_value(SZ, "2")}}})
+        after = FakeReg({key: {"values": {"same": cr.enc_value(SZ, "2"), "new": cr.enc_value(SZ, "3")}}})
+        col = cr.TraceCollector(1, 0, DEV, SID)
+        col.keys_deleted[key.lower()] = col.keys_created[key.lower()] = (key, "NTUSER", sub)
+        changes = cr.classify_registry(col, lambda hive, s: before.read(key), after.read)
+        self.assertEqual([(c["value"], c["change"]) for c in changes], [("lost", "value deleted"), ("new", "value added")])
+
+    @unittest.skipUnless(cr.is_admin(), "only an administrator can copy the registry")
+    def test_the_old_registry_is_as_it_was_a_moment_ago(self):
+        """Read from the hive files, a key made just before was missing: Windows writes them later."""
+        name = "Software\\SonarHiveTest"
+        folder = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, folder, True)
+        self.addCleanup(winreg.DeleteKey, winreg.HKEY_CURRENT_USER, name)
+        with winreg.CreateKey(winreg.HKEY_CURRENT_USER, name) as k:
+            winreg.SetValueEx(k, "v", 0, SZ, "before")
+            cr.save_hives(folder)
+            winreg.SetValueEx(k, "v", 0, SZ, "after")
+        hives = cr.SavedHives(folder)
+        try:
+            self.assertEqual(hives.read("NTUSER", name)["values"], {"v": [SZ, "before"]})
+            for hive, sub in (("SOFTWARE", r"Microsoft\Windows NT\CurrentVersion"), ("SYSTEM", "Select"), ("USRCLASS", "")):
+                self.assertIsNotNone(hives.read(hive, sub), hive)
+        finally:
+            hives.close()
+        shutil.rmtree(folder)   # nothing holds the copies any more
+
+    def test_a_hive_that_was_not_copied_is_an_error_not_an_empty_registry(self):
+        folder = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, folder, True)
+        with self.assertRaises(OSError):
+            cr.SavedHives(folder).read("NTUSER", "Software")
+        self.assertEqual(os.listdir(folder), [])
 
     def test_a_key_that_cannot_be_read_is_listed_not_fatal(self):
         col = cr.TraceCollector(1, 0, DEV, SID)

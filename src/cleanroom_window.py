@@ -1183,7 +1183,10 @@ class CleanPage(fw.Page):
         n = len(results)
         if not bad:
             title = "The change is undone." if n == 1 else f"All {n} changes are undone."
-            body = ""
+            left = self.session.get("unsupported") or []
+            body = "" if not left else (f"{len(left)} more can’t be undone and {'was' if len(left) == 1 else 'were'} "
+                                        f"left alone: " + "; ".join(u["path"] for u in left[:2])
+                                        + (" and others." if len(left) > 2 else "."))
         else:
             title = f"{n - len(bad)} of {n} steps are done."
             body = "Not done: " + "; ".join(f"{x['what']} ({x['error']})" for x in bad[:3])

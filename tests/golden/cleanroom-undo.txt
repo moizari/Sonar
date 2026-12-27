@@ -30,6 +30,7 @@ Anything removed or overwritten is first kept in <SESSIONS>\20261201-100000-pip-
 Undo: 2 of 3 steps done.
   note: restore C:\Users\alex\AppData\Local\pip\selfcheck.json: kept today's copy in undo-backup
   FAILED: remove key HKCU\Software\Spandrel: Access is denied
+1 more can't be undone and was left alone. `cleanroom show 20261201-100000-pip-install-spandrel` lists it.
 
 Verify session 20261201-100000-pip-install-spandrel (recorded): 8 recorded changes checked in <N> s, leftovers looked for in <N> s (from the change journal).
 1 not back to how they were:
@@ -55,6 +56,7 @@ Anything removed or overwritten is first kept in <SESSIONS>\20261201-100000-pip-
 Undo: 2 of 3 steps done.
   note: restore C:\Users\alex\AppData\Local\pip\selfcheck.json: kept today's copy in undo-backup
   FAILED: remove key HKCU\Software\Spandrel: Access is denied
+1 more can't be undone and was left alone. `cleanroom show 20261201-100000-pip-install-spandrel` lists it.
 
 Verify session 20261201-100000-pip-install-spandrel (recorded): 8 recorded changes checked in <N> s, leftovers looked for in <N> s (from the change journal).
 1 not back to how they were:

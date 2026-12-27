@@ -367,6 +367,21 @@ class SessionTests(CleanTabCase):
         self.assertIn("shadow copy is deleted", p.checks[2])
         self.assertEqual(p.chip, ("undone", "done"))
 
+    def test_what_could_not_be_undone_is_said_at_the_end(self):
+        app, p = self.open(unsupported=[{"path": "C:\\p\\moved in.txt", "reason": "made before the session started"}])
+        plan = {"steps": [{"op": "remove_dir", "path": "C:\\p\\new"}]}
+        result = {"results": [{"what": "remove folder C:\\p\\new", "ok": True}]}
+        verified = {"problems": [], "checked": 6, "leftovers": [], "how": "journal",
+                    "seconds_check": 0.1, "seconds_look": 0.2}
+        with mock.patch.object(cr, "build_plan", return_value=plan), \
+                mock.patch.object(cr, "run_undo", return_value=result), \
+                mock.patch.object(cr, "verify_session", return_value=verified):
+            p.ask_undo()
+            p.undo()
+            self.wait(app, lambda: p.changes.state == "done")
+        self.assertIn("1 more can’t be undone", p.changes.body)
+        self.assertIn("moved in.txt", p.changes.body)
+
     def test_saying_no_to_the_undo_prompt_changes_nothing(self):
         app, p = self.open()
         plan = {"steps": [{"op": "remove_dir", "path": "C:\\p\\new"}]}

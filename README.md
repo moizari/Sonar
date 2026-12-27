@@ -82,7 +82,7 @@ Both registry searches found the same 4,011 matches for `python`. Memory when no
 
 **regsearch** walks the registry in worker processes rather than threads (12 threads were slower than 1, because each registry call is tiny and the threads fight over Python's GIL). An idle worker takes over part of a busy worker's subtree, so one huge key like `HKLM\SOFTWARE\Classes` doesn't hold up the end. Snapshots are SQLite files. A diff folds a new key or folder with everything under it into one line, so a 300-file package reads as one change. [More in docs/regsearch.md](docs/regsearch.md)
 
-**cleanroom** has an elevated helper flush the registry hives, take a Volume Shadow Copy and start an ETW trace of file, registry and process events. Your command then runs as you, inside a job object, so every child process is followed too. Afterwards only events from that process tree are kept, and each touched file and key is compared with the shadow copy, so files that were only read don't count. Undo restores from the shadow copy and only ever touches what is in the record. The trace is read with `ctypes` calls to the Windows trace and TDH APIs, so no .NET or third-party package is involved. [More in docs/cleanroom.md](docs/cleanroom.md)
+**cleanroom** has an elevated helper take a Volume Shadow Copy, copy the registry and start an ETW trace of file, registry and process events. Your command then runs as you, inside a job object, so every child process is followed too. Afterwards only events from that process tree are kept, and each touched file and key is compared with those copies, so files that were only read don't count. Undo restores from the shadow copy and only ever touches what is in the record. The trace is read with `ctypes` calls to the Windows trace and TDH APIs, so no .NET or third-party package is involved. [More in docs/cleanroom.md](docs/cleanroom.md)
 
 **filesearch** reads every name on the drive with `FSCTL_QUERY_FILE_LAYOUT`, including every hard link, so `System32\notepad.exe` is found even though its main name is in `WinSxS`. The names go into SQLite with an FTS5 trigram index. Each search first replays the NTFS change journal from where the last one stopped, which needs no administrator rights, so results match the disk as it is now. When the journal no longer reaches back far enough, the gap is filled from the folders that changed since, also without administrator rights. The window asks the Windows shell for each result's icon on a separate thread, so programs and shortcuts show their own icons and typing never waits. [More in docs/filesearch.md](docs/filesearch.md)
 
@@ -103,6 +103,7 @@ src/
   regsearch.py          registry search, snapshots and diff
   cleanroom.py          record and undo one command
   etw.py                reads ETW trace files (used by cleanroom)
+  hivefile.py           reads a copy of the registry (used by cleanroom)
   filesearch.py         file index, change journal, right-click entry
   filerepair.py         fills a gap in the file index without administrator rights
   filesearch_window.py  the Sonar window, its tabs and the Files tab
