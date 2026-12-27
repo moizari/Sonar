@@ -43,8 +43,9 @@ class SetTests(unittest.TestCase):
                          ["Lighthouse", "Trench", "Red watch", "Kelp", "Abyss", "Driftwood", "Squid ink"])
         self.assertEqual([look["name"] for look in looks.SETS["light"].values()],
                          ["Buoy", "Lighthouse", "Lagoon", "Sandbar", "Seagrass", "Harbour", "Sea urchin"])
-        self.assertEqual(looks.Choice().look("dark")["name"], "Squid ink")
-        self.assertEqual(looks.Choice().look("light")["name"], "Lagoon")
+        nowhere = os.path.join(tempfile.gettempdir(), "no such folder", "window.json")   # not the user's own choice
+        self.assertEqual(looks.Choice(nowhere).look("dark")["name"], "Squid ink")
+        self.assertEqual(looks.Choice(nowhere).look("light")["name"], "Lagoon")
 
     def test_every_set_has_every_colour(self):
         every = {key for side in looks.SETS.values() for look in side.values() for key in look}
@@ -176,20 +177,45 @@ class LookWindowTests(tw.ClickCase):
         self.assertEqual(str(app.root.cget("background")).upper(), looks.SETS["dark"]["kelp"]["page"])
         self.assertEqual(looks.Choice(app.look.path).dark, "kelp")
 
-    def test_with_system_the_other_side_waits_for_windows(self):
-        app = self.menu(dark=True)
-        self.pick(app, "light", "harbour")
-        self.assertEqual((app.th["name"], app.look.light, app.look.mode), ("Squid ink", "harbour", "system"))
-        self.assertIn("light", app.said)
-        self.dark = False   # Windows is switched to light, and the window is used again
-        app.came_back()
-        self.assertEqual(app.th["name"], "Harbour")
+    def sets(self, app):
+        """The sets the open menu offers, and what it says over them."""
+        for r in app.popup.rows[len(looks.MODES):]:
+            self.assertIn(r["label"], tw.texts(app.popup))
+        self.assertEqual(len(tw.texts(app.popup)), len(app.popup.rows) + 1)   # and nothing else but the heading
+        return [r["label"] for r in app.popup.rows[len(looks.MODES):]], tw.texts(app.popup)[0]
 
-    def test_picking_from_the_other_side_of_a_fixed_mode_goes_there(self):
+    def test_the_menu_offers_only_the_sets_of_the_mode_picked(self):
+        light, dark = ([look["name"] for look in looks.SETS[side].values()] for side in ("light", "dark"))
+        for windows_dark in (True, False):
+            with self.subTest(windows_dark=windows_dark):
+                app = self.menu(dark=windows_dark)
+                now = (dark, "WINDOWS IS DARK NOW") if windows_dark else (light, "WINDOWS IS LIGHT NOW")
+                self.assertEqual(self.sets(app), now)   # System, until another is picked
+                self.pick(app, "mode", "light")
+                self.assertEqual(self.sets(app), (light, "LIGHT"))
+                self.pick(app, "mode", "dark")
+                self.assertEqual(self.sets(app), (dark, "DARK"))
+                self.pick(app, "mode", "system")
+                self.assertEqual(self.sets(app), now)
+                app.close()
+
+    def test_each_mode_keeps_its_own_set(self):
         app = self.menu(dark=True)
-        self.pick(app, "mode", "dark")
+        self.pick(app, "dark", "abyss")
+        self.pick(app, "mode", "light")
         self.pick(app, "light", "sandbar")
         self.assertEqual((app.th["name"], app.look.mode), ("Sandbar", "light"))
+        self.pick(app, "mode", "system")
+        self.assertEqual((app.th["name"], app.look.mode), ("Abyss", "system"))
+
+    def test_an_open_menu_follows_windows(self):
+        app = self.menu(dark=True)
+        self.dark = False   # Windows is switched to light, and the window is used again
+        app.came_back()
+        self.assertEqual(app.th["name"], "Lagoon")
+        self.assertEqual(self.sets(app)[1], "WINDOWS IS LIGHT NOW")
+        self.pick(app, "light", "harbour")
+        self.assertEqual((app.th["name"], app.look.mode), ("Harbour", "system"))
 
     def test_the_keys_reach_every_choice(self):
         app = self.show(dark=True)

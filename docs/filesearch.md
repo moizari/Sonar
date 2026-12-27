@@ -58,7 +58,9 @@ The catch: the journal is a fixed-size ring. On a busy 32 MB system-drive journa
 
 **A gap is filled without administrator rights.** When a catch-up finds a gap, it fills it before it exits. Windows stamps every folder with the time a name in it was last made, renamed or deleted, and nothing resets that stamp, not even a program that sets a folder's modified date back. So the repair asks every folder in the index for its stamp, lists the ones changed since the gap began, compares them with the index, and looks up each name that differs. A folder made in the gap is read with everything inside it. The window does the same for the drive it shows when it opens on an index with a gap (after the PC was off or busy, say), in a separate program, so you can search meanwhile. If a repair is cut short, the gap stays named and the next one starts again.
 
-One thing is left to a build: folders you can't open yourself. On the PC below that was 19,978 of 566,000, nearly all of them Windows' own (`System32\config`, for example). `filesearch info` says how many, and `filesearch build` reads those too.
+The Windows image that Windows Sandbox and containers use (`C:\ProgramData\Microsoft\Windows\Containers\Layers`) is left out. Windows' own driver for it, `wcifs.sys`, never lets go of a folder opened in there, by any program and by path or by ID, and each one costs about 4 KB of memory until the PC restarts. It held 161,619 of 567,755 folders on the PC below, so one repair that opened them all would have cost about 600 MB. A layer that is added or deleted is still noticed, and what is in the index already can still be found.
+
+Folders you can't open yourself are left to a build. On the PC below that was 19,978 of 566,000, nearly all of them Windows' own (`System32\config`, for example). `filesearch info` says how many, and `filesearch build` reads those too.
 
 ## The window
 
@@ -89,11 +91,11 @@ When a search inside a folder finds nothing, the window offers to search the who
 
 ![The colours menu open over a search, in the light and the dark window](colours.png)
 
-- **System** follows the Windows light or dark setting. **Light** and **Dark** stay with one of them.
+- **System** follows the Windows light or dark setting. **Light** and **Dark** stay with one of them. The menu offers the sets for the one picked: with **System**, those for what Windows is set to now.
 - For light there are Buoy, Lighthouse, Lagoon, Sandbar, Seagrass, Harbour and Sea urchin. Lagoon is used until you pick another.
 - For dark there are Lighthouse, Trench, Red watch, Kelp, Abyss, Driftwood and Squid ink. Squid ink is used until you pick another.
 
-With **System** on, you can pick a set for each: the one for the setting Windows isn't on shows when Windows changes. The choice covers all three tabs and is kept in `%LOCALAPPDATA%\Sonar\window.json`.
+Light and dark each keep the set picked for them, so with **System** on the window changes to the other one when Windows does. The choice covers all three tabs and is kept in `%LOCALAPPDATA%\Sonar\window.json`.
 
 While the window gets ready, a small buoy bobs on the water with its light blinking, in either theme. While an index is built, a radar turns and lights up what it passes. A search that finds nothing shows a radar sweep or two rolling waves. They all stand still when the Windows setting **Animation effects** (Settings, Accessibility, Visual effects) is off.
 
@@ -161,4 +163,4 @@ Checked against the disk: every name under a user profile's Downloads folder (11
 - Names only, not file contents.
 - New names inside folders you can't open yourself (`WindowsApps`, `System Volume Information`) are picked up only by the next build. Deletions there are still applied.
 - If the index falls further behind than the journal reaches, searches name the hours that may be wrong until the gap is filled, which takes about half a minute.
-- Filling a gap leaves out folders you can't open yourself, until the next build.
+- Filling a gap leaves out folders you can't open yourself, and what changed inside the Windows image that Windows Sandbox and containers use, until the next build.

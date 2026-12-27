@@ -295,7 +295,7 @@ class DiffList(fw.ResultList):
 # The parts above the lists
 # --------------------------------------------------------------------------
 
-class Switch(tk.Canvas):
+class Switch(fw.Sheet):
     """[Search] [Snapshots], and a line on what the part does."""
 
     def __init__(self, page):
@@ -321,7 +321,7 @@ class Switch(tk.Canvas):
         self.create_text(w - 20 * s, 24 * s, anchor="e", text=note, font=p.fonts["count"], fill=th["sub"])
 
 
-class SearchHeader(fw.Buttons, tk.Canvas):
+class SearchHeader(fw.Buttons, fw.Sheet):
     """The words to find, then how and where to look."""
 
     def __init__(self, page):
@@ -376,7 +376,7 @@ class SearchHeader(fw.Buttons, tk.Canvas):
             self.configure(height=height)
 
 
-class SnapBar(tk.Canvas):
+class SnapBar(fw.Sheet):
     """A name and Take snapshot, then what a snapshot holds."""
 
     def __init__(self, page):
@@ -419,7 +419,7 @@ class SnapBar(tk.Canvas):
                          width=w - 2 * P, tags="art")
 
 
-class DiffHead(tk.Canvas):
+class DiffHead(fw.Sheet):
     """Which two moments, and a box that keeps only the lines with some words."""
 
     def __init__(self, master, page):

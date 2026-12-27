@@ -5,6 +5,7 @@ The window is hidden, the index is the small made-up drive of
 test_filesearch, and the drive list is made up too.
 """
 
+import inspect
 import os
 import sys
 import time
@@ -64,6 +65,133 @@ class WindowCase(tf.IndexCase):
 
 def texts(canvas):
     return [canvas.itemcget(i, "text") for i in canvas.find_all() if canvas.type(i) == "text"]
+
+
+def picture(canvas):
+    """All that is drawn, in order: what each item is, where, and its options."""
+    return [(canvas.type(i), [round(x, 1) for x in canvas.coords(i)],
+             {k: canvas.itemcget(i, k) for k in ("fill", "outline", "width", "start", "extent", "text", "image")
+              if k in canvas.itemconfigure(i)}) for i in canvas.find_all()]
+
+
+class MemoryTests(WindowCase):
+    """The window can stay open for days. Tk keeps a little memory for every
+    canvas item ever made, and Windows a handle for every icon."""
+
+    def fresh(self, canvas, *size):
+        """What the canvas looks like drawn from nothing."""
+        for item, _key, _options in canvas._drawn:
+            tk.Canvas.delete(canvas, item)
+        canvas._drawn = ()
+        canvas.paint(*size)
+        return picture(canvas)
+
+    def test_every_drawn_part_can_redraw_without_making_new_items(self):
+        for dark in (True, False):
+            app = self.make(dark=dark)
+            app.show_tab("registry")
+            app.show_tab("cleanroom")
+            app.banner.start_build(True)
+            parts, todo = [], [app.root]
+            while todo:
+                w = todo.pop()
+                todo += w.winfo_children()
+                if isinstance(w, tk.Canvas) and hasattr(w, "paint"):
+                    parts.append(w)
+            self.assertGreater(len(parts), 12)
+            for w in parts:
+                size = (820, 500)[:len(inspect.signature(w.paint).parameters)]
+                with self.subTest(dark=dark, part=type(w).__name__), \
+                        mock.patch.object(fw.time, "monotonic", return_value=100.0):
+                    try:
+                        w.paint(*size)
+                    except (AttributeError, TypeError, KeyError):
+                        continue   # a part with nothing to show yet
+                    items, first = set(w.find_all()), picture(w)
+                    w.paint(*size)
+                    self.assertEqual(set(w.find_all()), items)
+                    self.assertEqual(picture(w), first)
+            app.close()
+
+    def test_a_moving_picture_is_the_one_a_new_drawing_gives(self):
+        for dark in (True, False):
+            app = self.make(dark=dark)
+            lst = app.list
+            for state in ("loading", "nothing", "building"):
+                with self.subTest(dark=dark, state=state), mock.patch.object(fw.time, "monotonic") as clock:
+                    clock.return_value = lst.t0 = 100.0
+                    lst.show_state(state, "Title", "Some more words")
+                    lst.paint(800, 500)
+                    items = lst.find_all()
+                    for i in range(1, 30):
+                        clock.return_value = 100 + i * 0.13
+                        lst.paint(800, 500)
+                        if state != "building":   # the radar's lights come and go
+                            self.assertEqual(lst.find_all(), items)
+                        self.assertEqual(picture(lst), self.fresh(lst, 800, 500))
+                        items = lst.find_all()
+            app.close()
+
+    def test_rows_look_the_same_however_they_were_reached(self):
+        for dark in (True, False):
+            app = self.make(dark=dark)
+            lst = app.list
+            lst.icons = None
+            rows = [(rf"C:\some folder {i % 7}\read me {i} {'old readme ' * (i % 3)}.txt", i % 4 == 0) for i in range(60)]
+            lst.set_items(rows, ["read"], {p: (i * 1000, 1.7e9) for i, (p, _d) in enumerate(rows)})
+            for sel, hover, top in ((0, -1, 0), (0, 3, 0), (3, 3, 0), (5, 2, 90), (5, -1, 700), (59, 58, 2400), (0, 1, 0)):
+                with self.subTest(dark=dark, sel=sel, hover=hover, top=top):
+                    lst.sel, lst.hover, lst.top = sel, hover, top
+                    lst.paint(800, 500)
+                    self.assertEqual(picture(lst), self.fresh(lst, 800, 500))
+            app.close()
+
+    def test_moving_the_mouse_over_the_rows_makes_no_items(self):
+        app = self.make()
+        lst = app.list
+        lst.icons = None
+        lst.set_items([(rf"C:\folder\readme {i}.txt", False) for i in range(60)], ["read"])
+        lst.hover = 1
+        lst.paint(800, 500)
+        items = set(lst.find_all())
+        for lst.hover in range(2, 9):
+            lst.paint(800, 500)
+            self.assertEqual(set(lst.find_all()), items)
+
+    def test_a_drawing_that_fails_halfway_leaves_nothing_behind(self):
+        app = self.make()
+        lst = app.list
+        lst.icons = None
+        lst.set_items([(rf"C:\folder\readme {i}.txt", False) for i in range(60)], ["read"])
+        lst.paint(800, 500)
+        for part in ("coords", "itemconfigure"):
+            real, calls = getattr(lst, part), []
+
+            def fails(*a, **kw):
+                calls.append(a)
+                if len(calls) == 3:
+                    raise tk.TclError("stopped")
+                return real(*a, **kw)
+            lst.sel += 1   # so something needs changing
+            with mock.patch.object(lst, part, fails), self.assertRaises(tk.TclError):
+                lst.paint(800, 500)
+            lst.paint(800, 500)
+            self.assertEqual(picture(lst), self.fresh(lst, 800, 500))
+
+    def test_only_the_icons_used_last_are_kept(self):
+        app = self.make()
+        icons, png = fw.Icons(16, app.post), fw.shellicon.png(1, 1, b"\1\2\3\xff")
+        folders = [rf"C:\folder {i}" for i in range(icons.KEEP + 50)]
+        for f in folders:
+            self.assertIsNone(icons.get(f, True))
+            icons._store(f, png)
+            self.assertIsNotNone(icons.get(folders[0], True))   # on screen all along
+        self.assertEqual(len(icons.images), icons.KEEP)
+        self.assertIsNotNone(icons.get(folders[-1], True))
+        while not icons.jobs.empty():
+            icons.jobs.get()
+        self.assertIsNone(icons.get(folders[1], True))          # let go of, so it is asked for again
+        self.assertEqual(icons.jobs.get_nowait(), (folders[1], folders[1]))
 
 
 class TabTests(WindowCase):

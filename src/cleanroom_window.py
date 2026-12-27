@@ -236,6 +236,7 @@ class ChangeList(fw.ResultList):
     def __init__(self, master, page):
         super().__init__(master, page)
         self.page, self.row_h, self.checks, self.buttons = page, int(30 * page.s), [], []
+        self.tag_bind("done-btn", "<Button-1>", self._done_pressed)
         self.tag_bind("done-btn", "<Enter>", lambda e: self.configure(cursor="hand2"))
         self.tag_bind("done-btn", "<Leave>", lambda e: self.configure(cursor=""))
 
@@ -286,11 +287,17 @@ class ChangeList(fw.ResultList):
             y += 18 * s
             widths = [f["button"].measure(label) + 28 * s for label, _ in self.buttons]
             x = w / 2 - (sum(widths) + 8 * s * (len(widths) - 1)) / 2
-            for (label, fn), bw in zip(self.buttons, widths):
+            for (label, _fn), bw in zip(self.buttons, widths):
                 tag = f"done-{label}"
                 fw.draw_button(self, x, y, label, th, s, f["button"], False, ("done-btn", tag))
-                self.tag_bind(tag, "<Button-1>", lambda e, fn=fn: fn())
                 x += bw + 8 * s
+
+    def _done_pressed(self, _e):
+        tags = self.gettags("current")
+        for label, fn in self.buttons:
+            if f"done-{label}" in tags:
+                fn()
+                return
 
 
 # --------------------------------------------------------------------------
@@ -300,7 +307,7 @@ class ChangeList(fw.ResultList):
 PASS_KEYS = {"Control-Tab", "Control-Shift-Tab", "Control-Key-1", "Control-Key-2", "Control-Key-3"}
 
 
-class Console(tk.Canvas):
+class Console(fw.Sheet):
     """The recorded command's console, drawn from a console.Screen. Keys
     typed here go to the command; Ctrl+V pastes."""
 
@@ -441,7 +448,7 @@ class Console(tk.Canvas):
 # The parts above and below the lists
 # --------------------------------------------------------------------------
 
-class CommandBar(tk.Canvas):
+class CommandBar(fw.Sheet):
     """The command to record, Record, and where it runs."""
 
     def __init__(self, page):
@@ -525,7 +532,7 @@ def shield(c, x, cy, s, colour):
                   x, cy, x, cy - 5 * s, x + 5.5 * s, cy - 7 * s, fill=colour, width=w, joinstyle="round", tags="art")
 
 
-class RecordHead(tk.Canvas):
+class RecordHead(fw.Sheet):
     """Over the console: RECORDING, the command, how long it has run, Stop."""
 
     def __init__(self, page):
@@ -568,7 +575,7 @@ class RecordHead(tk.Canvas):
                              font=f["body"], fill=th["sub"])
 
 
-class SessionHead(tk.Canvas):
+class SessionHead(fw.Sheet):
     """A session's command, when and where it ran, and what it still holds."""
 
     def __init__(self, page):
@@ -612,7 +619,7 @@ class SessionHead(tk.Canvas):
                                                             keep_end=False), font=f["mono"], fill=th["sub"])
 
 
-class TopNote(tk.Canvas):
+class TopNote(fw.Sheet):
     """Over the changes: the tallies, or the undo steps' note and the
     warning when some changed after the session."""
 
@@ -650,7 +657,7 @@ class TopNote(tk.Canvas):
         return int(42 * self.page.s)
 
 
-class Banner(tk.Canvas):
+class Banner(fw.Sheet):
     """CHANGED SINCE, under the undo steps."""
 
     def __init__(self, master, page):
@@ -675,7 +682,7 @@ class Banner(tk.Canvas):
                          width=x2 - x1 - 28 * s)
 
 
-class ActionBar(tk.Canvas):
+class ActionBar(fw.Sheet):
     """A note, then the two choices: Keep changes and Undo…, or Cancel and Undo N changes."""
 
     def __init__(self, page):

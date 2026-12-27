@@ -49,6 +49,11 @@ DEFAULT_FOLDERS = [
     "%LOCALAPPDATA%", "%APPDATA%", "%TEMP%", r"%USERPROFILE%\.cache",
     "%ProgramData%", "%ProgramFiles%", "%ProgramFiles(x86)%",
 ]
+# The Windows image that Windows Sandbox and containers use, under %ProgramData%.
+# Windows' own driver for it (wcifs.sys) never lets go of a folder opened in
+# there, by any program and by path or by ID: 4 KB of kernel memory each, until
+# the PC restarts. It can hold 160,000 folders, so nothing here goes in.
+LAYERS = r"\Microsoft\Windows\Containers\Layers"
 DATA_DIR = os.path.join(os.environ.get("LOCALAPPDATA", os.path.expanduser("~")), "Sonar")
 INDEX_NAME = "index"
 # On a 6-core, 12-thread CPU, 6 processes beat 4, 8 and 12.
@@ -906,10 +911,15 @@ def _is_link(entry):
     return getattr(entry.stat(follow_symlinks=False), "st_reparse_tag", 0) == JUNCTION_TAG
 
 
+def is_layers(path):
+    """Is this the folder that holds the container image (see LAYERS)?"""
+    return path.lower().endswith(LAYERS.lower())
+
+
 def walk_files(folders, exclude=(), threads=4):
     """List every file and folder under `folders`, not following links or
-    junctions. Yields batches of (ph, parent, name, size, mtime_ns, kind)
-    rows, kind 0 = file, 1 = folder, 2 = link or junction.
+    junctions and not entering LAYERS. Yields batches of (ph, parent, name,
+    size, mtime_ns, kind) rows, kind 0 = file, 1 = folder, 2 = link or junction.
     4 threads list the default folders in about half the time one thread takes."""
     ex = [e.lower().rstrip("\\") for e in exclude]
     q = queue.Queue()
@@ -946,6 +956,8 @@ def walk_files(folders, exclude=(), threads=4):
                                     batch.append((path_hash(p), parent, e.name, 0, st.st_mtime_ns, 2))
                                 elif e.is_dir(follow_symlinks=False):
                                     batch.append((path_hash(p), parent, e.name, 0, 0, 1))
+                                    if is_layers(p):
+                                        continue
                                     if q.qsize() < threads:
                                         q.put(p)
                                     else:
@@ -1211,8 +1223,11 @@ def diff_snapshots(old_path, new_path):
     # Snapshots saved inside a listed folder show up in each other: leave the two files out.
     own = {os.path.normcase(os.path.abspath(p)) for p in (old_path, new_path)}
 
+    # And one taken by an older Sonar lists what is in LAYERS, which newer ones leave out.
+    inside = LAYERS.lower() + "\\"
+
     def not_own(rows):
-        return [r for r in rows if os.path.normcase(r[0]) not in own]
+        return [r for r in rows if os.path.normcase(r[0]) not in own and inside not in r[0].lower()]
 
     return {
         "meta_old": meta_a, "meta_new": meta_b,

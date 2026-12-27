@@ -32,9 +32,10 @@ class FakeDisk:
     {id: (name, is_dir)}). Files have the path their folder gives them."""
 
     def __init__(self, tree, shut=(), hidden=()):
-        self.tree, self.shut, self.hidden, self.listed = tree, set(shut), set(hidden), []
+        self.tree, self.shut, self.hidden, self.listed, self.asked = tree, set(shut), set(hidden), [], []
 
     def changed_at(self, frn):
+        self.asked.append(frn)
         if frn in self.shut:
             return None, 5
         return (self.tree[frn][1], 0) if frn in self.tree else (None, 87)
@@ -92,7 +93,7 @@ def touch(tree, frn, **new):
     tree[frn] = (path, AFTER, inside)
 
 
-class RepairTests(tf.IndexCase):
+class RepairCase(tf.IndexCase):
     def setUp(self):
         super().setUp()
         self.set_gap(*GAP)
@@ -107,6 +108,8 @@ class RepairTests(tf.IndexCase):
         self.disk = FakeDisk(tree, **kw)
         return fr.repair(self.con, "C:", self.disk)
 
+
+class RepairTests(RepairCase):
     def test_an_index_with_no_gap_is_left_alone(self):
         self.con.execute("DELETE FROM meta WHERE k IN ('gap_from', 'gap_to')")
         self.assertIsNone(self.repair({}))
@@ -192,6 +195,76 @@ class RepairTests(tf.IndexCase):
             self.repair(tree)
         self.assertFalse(self.con.in_transaction)
         self.assertEqual(self.gap(), {"from": GAP[0], "to": GAP[1]})
+
+
+LAYERS = r"C:\ProgramData\Microsoft\Windows\Containers\Layers"
+
+
+class LayerTests(RepairCase):
+    """The Windows image that Windows Sandbox and containers use. Windows never
+    lets go of a folder opened in there, so the repair must not go in."""
+
+    def setUp(self):
+        super().setUp()
+        self.above = [(400, ROOT, "ProgramData"), (401, 400, "Microsoft"), (402, 401, "Windows"),
+                      (403, 402, "Containers"), (404, 403, "Layers")]
+        self.layer = [(405, 404, "abc"), (406, 405, "Files"), (407, 406, "Windows")]
+
+    def index(self, folders):
+        self.con.executemany("INSERT INTO e VALUES (?,?,?,1)", folders)
+
+    def with_layers(self):
+        self.index(self.above + self.layer)
+        self.con.execute("INSERT INTO e VALUES (408, 407, 'kernel99.dll', 0)")
+        return self.on_disk()
+
+    def on_disk(self):
+        tree = same_as_index()
+        touch(tree, ROOT, _400=("ProgramData", True))
+        path = "C:"
+        steps = self.above + self.layer
+        for (frn, _p, name), below in zip(steps, steps[1:] + [None]):
+            path += "\\" + name
+            tree[frn] = (path, AFTER, {below[0]: (below[2], True)} if below else {408: ("kernel99.dll", False)})
+        return tree
+
+    def test_folders_inside_a_layer_are_never_opened(self):
+        self.repair(self.with_layers())
+        self.assertFalse({406, 407} & set(self.disk.asked + self.disk.listed))
+        self.assertEqual(self.find("kernel99")[0], [LAYERS + r"\abc\Files\Windows\kernel99.dll"])   # still found
+        self.assertIsNone(self.gap())
+
+    def test_a_layer_made_in_the_gap_is_added_but_not_entered(self):
+        tree = self.with_layers()
+        tree[404] = (LAYERS, AFTER, {405: ("abc", True), 410: ("newlayer", True)})
+        tree[410] = (LAYERS + r"\newlayer", AFTER, {411: ("Files", True)})
+        tree[411] = (LAYERS + r"\newlayer\Files", AFTER, {})
+        self.repair(tree)
+        self.assertEqual(self.find("newlayer")[0], [LAYERS + r"\newlayer"])
+        self.assertFalse({410, 411} & set(self.disk.asked + self.disk.listed))
+
+    def test_layers_that_are_all_new_are_not_entered(self):
+        self.repair(self.on_disk())   # Windows Sandbox was turned on in the gap
+        self.assertEqual(self.find("Containers")[0], [LAYERS.rpartition("\\")[0]])
+        self.assertEqual(self.find("abc")[0], [LAYERS + r"\abc"])
+        self.assertFalse({405, 406, 407} & set(self.disk.asked + self.disk.listed))
+
+    def test_a_layer_deleted_in_the_gap_goes_with_everything_in_it(self):
+        tree = self.with_layers()
+        for frn in (405, 406, 407):
+            del tree[frn]
+        tree[404] = (LAYERS, AFTER, {})
+        self.repair(tree)
+        self.assertEqual(self.con.execute("SELECT count(*) FROM e WHERE frn BETWEEN 405 AND 408").fetchone()[0], 0)
+
+    def test_other_folders_called_layers_are_read(self):
+        self.index([(420, 101, "Layers"), (421, 420, "art")])
+        tree = same_as_index()
+        touch(tree, 101, _420=("Layers", True))
+        tree[420] = (HOME + r"\Layers", AFTER, {421: ("art", True)})
+        tree[421] = (HOME + r"\Layers\art", AFTER, {422: ("sky99.psd", False)})
+        self.repair(tree)
+        self.assertEqual(self.find("sky99")[0], [HOME + r"\Layers\art\sky99.psd"])
 
 
 class RealFolderTests(unittest.TestCase):

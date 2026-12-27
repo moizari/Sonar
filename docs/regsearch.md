@@ -39,7 +39,7 @@ regsearch diff before
 
 `diff before` takes a fresh snapshot (saved as `before-now`) and compares. To compare two saved snapshots: `regsearch diff before after`.
 
-A snapshot holds every registry key with its last-write time, every value (name, type, a hash of its data, and the text of string values), and a listing of `%LOCALAPPDATA%` (which holds `%TEMP%`), `%APPDATA%`, `%USERPROFILE%\.cache`, `%ProgramData%` and both Program Files folders. Add folders with `--folder D:\Tools`, or leave them out with `--no-files`.
+A snapshot holds every registry key with its last-write time, every value (name, type, a hash of its data, and the text of string values), and a listing of `%LOCALAPPDATA%` (which holds `%TEMP%`), `%APPDATA%`, `%USERPROFILE%\.cache`, `%ProgramData%` and both Program Files folders. Add folders with `--folder D:\Tools`, or leave them out with `--no-files`. What is inside `%ProgramData%\Microsoft\Windows\Containers\Layers`, the Windows image that Windows Sandbox and containers use, is not listed: Windows keeps about 4 KB of memory for every folder opened in there until the PC restarts.
 
 The diff lists keys, values and files that were added, removed or changed, grouped by where they are. A new key or folder with things inside is one line with a count, so a 300-file package is one line, not 300. This catches what a name search misses: a value that points into the app's folder without containing its name, a cache folder under another name, a changed setting.
 

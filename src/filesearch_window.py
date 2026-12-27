@@ -23,7 +23,9 @@ result for the same choices. "All of C:" opens a menu of the PC's drives
 from __future__ import annotations
 
 import base64
+import collections
 import ctypes
+import functools
 import math
 import os
 import queue
@@ -239,6 +241,95 @@ def clock(t):
 # --------------------------------------------------------------------------
 # Drawing helpers
 # --------------------------------------------------------------------------
+
+class Sheet(tk.Canvas):
+    """A canvas whose paint() draws everything on it anew, without making it
+    anew. Tk never gives back all the memory of an item it deletes: the mouse
+    crossing the results cost 15 KB a row, and a moving picture 130 MB an hour.
+    So paint() clears and draws as on any canvas, and what it draws moves and
+    recolours the items of last time. Only what is left over is deleted."""
+
+    _drawn = ()       # [item, key, options] of every item paint() drew, in order
+    _spare = None     # while painting: {key: those of last time not used yet}
+
+    def __init_subclass__(cls, **kw):
+        super().__init_subclass__(**kw)
+        if "paint" in cls.__dict__:
+            cls.paint = cls._reusing(cls.paint)
+
+    @staticmethod
+    def _reusing(paint):
+        @functools.wraps(paint)
+        def painted(self, *a, **kw):
+            if self._spare is not None:   # called by a paint() of its own
+                return paint(self, *a, **kw)
+            before, self._drawn, self._spare, self._in_order = self._drawn, [], {}, True
+            for one in before:
+                self._spare.setdefault(one[1], collections.deque()).append(one)
+            self._before = before
+            left = before
+            try:
+                done = paint(self, *a, **kw)
+                left = [one for ones in self._spare.values() for one in ones]
+                return done
+            except BaseException:   # which items are half changed is anyone's guess: start anew next time
+                left, self._drawn = before + self._drawn, []
+                raise
+            finally:
+                self._spare, self._before = None, ()
+                for one in left:
+                    super(Sheet, self).delete(one[0])
+        return painted
+
+    def delete(self, *tags):
+        if self._spare is None or tags not in (("all",), ("art",)):   # else paint() is clearing first: see _reusing
+            super().delete(*tags)
+
+    def _item(self, make, xy, options):
+        if self._spare is None:
+            return make(self, *xy, **options)
+        # The tags are in the key because Tk tells an item its mouse has come or gone by the tags it has then.
+        key = make, frozenset(options), options.get("tags", ())
+        ones = self._spare.get(key)
+        if ones:
+            one = ones.popleft()
+            item, _key, old = one
+            self.coords(item, *xy)
+            new = {k: v for k, v in options.items() if v != old[k]}
+            if new:
+                self.itemconfigure(item, **new)
+            one[2] = options
+            at = len(self._drawn)
+            self._in_order = self._in_order and self._before[at] is one
+            if not self._in_order:   # keep what is drawn later on top
+                self.tag_raise(item)
+        else:
+            item, self._in_order = make(self, *xy, **options), False
+            one = [item, key, options]
+        self._drawn.append(one)
+        return item
+
+    def create_arc(self, *xy, **options):
+        return self._item(tk.Canvas.create_arc, xy, options)
+
+    def create_image(self, *xy, **options):
+        return self._item(tk.Canvas.create_image, xy, options)
+
+    def create_line(self, *xy, **options):
+        return self._item(tk.Canvas.create_line, xy, options)
+
+    def create_oval(self, *xy, **options):
+        return self._item(tk.Canvas.create_oval, xy, options)
+
+    def create_polygon(self, *xy, **options):
+        return self._item(tk.Canvas.create_polygon, xy, options)
+
+    def create_rectangle(self, *xy, **options):
+        return self._item(tk.Canvas.create_rectangle, xy, options)
+
+    def create_text(self, *xy, **options):
+        return self._item(tk.Canvas.create_text, xy, options)
+
 
 def rounded(canvas, x1, y1, x2, y2, r, **kw):
     r = max(0, min(r, (x2 - x1) / 2, (y2 - y1) / 2))
@@ -659,12 +750,16 @@ class Searcher(threading.Thread):
 class Icons(threading.Thread):
     """Fetches the icon Windows shows for each result on its own thread, so
     typing never waits for the shell. Files of one type share one icon;
-    programs, shortcuts and folders each get their own (see shellicon)."""
+    programs, shortcuts and folders each get their own (see shellicon), so
+    only the KEEP used last are kept: each one holds a Windows graphics handle,
+    and a program can have 10,000."""
+
+    KEEP = 500      # many more than there are rows on any screen
 
     def __init__(self, size, post):
         super().__init__(daemon=True)
         self.size, self.post = size, post
-        self.images = {}        # key -> PhotoImage, or None when the shell had nothing
+        self.images = {}        # key -> PhotoImage, or None when the shell had nothing; the one used last is last
         self.asked = set()
         self.jobs = queue.LifoQueue()   # newest first: the rows on screen now
         self.fresh = False
@@ -673,7 +768,8 @@ class Icons(threading.Thread):
         """The icon if it is ready; otherwise asks for it once and returns None."""
         key = shellicon.cache_key(path, is_dir)
         if key in self.images:
-            return self.images[key]
+            img = self.images[key] = self.images.pop(key)
+            return img
         if key not in self.asked:
             self.asked.add(key)
             self.jobs.put((key, path))
@@ -701,6 +797,10 @@ class Icons(threading.Thread):
             self.images[key] = tk.PhotoImage(data=base64.b64encode(data).decode("ascii")) if data else None
         except tk.TclError:
             self.images[key] = None
+        while len(self.images) > self.KEEP:
+            old = next(iter(self.images))
+            del self.images[old]
+            self.asked.discard(old)   # asked for again if its row comes back
         self.fresh = True
 
 
@@ -708,7 +808,7 @@ class Icons(threading.Thread):
 # The result list
 # --------------------------------------------------------------------------
 
-class ResultList(tk.Canvas):
+class ResultList(Sheet):
     """The results, drawn by hand: only the rows on screen are drawn, each
     with the icon Windows shows for the file, its name with the matched
     letters marked, and its folder under it. With no rows to show it shows a
@@ -1097,7 +1197,7 @@ class Buttons:
         return {"hot": self.hot == tag, "is_open": self.menus.popup_from == (self, tag)}
 
 
-class Header(Buttons, tk.Canvas):
+class Header(Buttons, Sheet):
     """The search field and the options under it, drawn on one canvas."""
 
     def __init__(self, app):
@@ -1231,7 +1331,7 @@ def build_fraction(step, done, total, seconds):
     return lo
 
 
-class Banner(tk.Canvas):
+class Banner(Sheet):
     """The strip over the results when recent changes may be missing from the
     index. While the gap is being filled it only says so (action_label None);
     when that failed it has a button to rebuild the index. While it builds
@@ -1479,7 +1579,7 @@ class Banner(tk.Canvas):
         self.create_text((x1 + x2) / 2, label_y, text=self.bar_label(), font=bf, fill=label_c)
 
 
-class Footer(tk.Canvas):
+class Footer(Sheet):
     """The line under the results: how current the index is, then the keys."""
 
     KEYS = ((("Ctrl", "Shift", "C"), "copy path"), (("Ctrl", "Enter"), "open"))
@@ -1558,7 +1658,7 @@ def draw_tab_icon(c, name, x, y, s, colour, tags=()):
             c.create_arc(*xy, start=-90, extent=180, style="arc", outline=colour, width=width, tags=tags)
 
 
-class TabBar(Buttons, tk.Canvas):
+class TabBar(Buttons, Sheet):
     """The tools along the top, underlined when it is dark and a white pill
     in a pale track when it is light, and the colours button at the end."""
 
@@ -1677,7 +1777,7 @@ def menu_row(label, run, on=None, off=False, keys="", sub=""):
     return {"label": label, "run": run, "on": on, "off": off, "keys": keys, "sub": sub}
 
 
-class Popup(tk.Canvas):
+class Popup(Sheet):
     """A menu drawn in the window's own look: Windows' own menus stay white in
     the dark theme and swallow the click that closes them. App.open_popup
     shows it. Up and Down move, Enter or a click picks, and Esc or a click
@@ -1869,19 +1969,29 @@ class RowMenu(Popup):
 
 
 class ColourMenu(Popup):
-    """The window's colours: follow Windows or stay light or dark, and the set
-    for each. It stays open after a pick, to try one after another."""
+    """The window's colours: follow Windows or stay light or dark, then the
+    sets for that one: with System, for what Windows is now. It stays open
+    after a pick, to try one after another."""
 
-    ROW, HEAD, COLUMN = 34, 28, 172   # sizes at 100 %
+    ROW, HEAD, WIDE = 34, 28, 232   # sizes at 100 %
 
     def __init__(self, app):
+        super().__init__(app, self.choices(app))
+
+    @staticmethod
+    def choices(app):
+        side = app.look.side(app.windows_dark)
         rows = [{"side": "mode", "key": key, "label": label} for key, label in looks.MODES]
         rows += [{"side": side, "key": key, "label": look["name"], "look": look}
-                 for side in ("light", "dark") for key, look in looks.SETS[side].items()]
-        super().__init__(app, [dict(r, off=False) for r in rows])
+                 for key, look in looks.SETS[side].items()]
+        return [dict(r, off=False) for r in rows]
+
+    def draw(self):
+        self.rows = self.choices(self.app)   # a mode was picked, or Windows changed
+        super().draw()
 
     def width(self):
-        return int(2 * self.COLUMN * self.app.s + 2 * self.pad)
+        return int(self.WIDE * self.app.s + 2 * self.pad)
 
     def height(self):
         most = max(len(sets) for sets in looks.SETS.values())
@@ -1899,10 +2009,8 @@ class ColourMenu(Popup):
         if r["side"] == "mode":
             x = self.pad + wide * i / len(looks.MODES)
             return x, self.pad, x + wide / len(looks.MODES), self.pad + self.row_h - 2 * s
-        nth = list(looks.SETS[r["side"]]).index(r["key"])
-        x = self.pad + (wide / 2 if r["side"] == "dark" else 0)
-        y = self.pad + self.row_h + self.HEAD * s + nth * self.row_h
-        return x, y, x + wide / 2, y + self.row_h - 2 * s
+        y = self.pad + self.row_h + self.HEAD * s + (i - len(looks.MODES)) * self.row_h
+        return self.pad, y, self.pad + wide, y + self.row_h - 2 * s
 
     def _index_at(self, x, y):
         for i in range(len(self.rows)):
@@ -1927,11 +2035,9 @@ class ColourMenu(Popup):
         drop = 3 * s if not th["dark"] else 4 * s
         rounded(self, 0, drop, w - 1, h - 1, 12 * s, fill=th["menu_shadow"], outline="")
         rounded(self, 0, 0, w - 1, h - 1 - drop, 12 * s, fill=th["menu_bg"], outline=th["menu_line"])
-        on_show = app.look.side(app.windows_dark)
-        for side, x in (("light", self.pad), ("dark", w / 2)):
-            self.create_text(x + 12 * s, self.pad + self.row_h + self.HEAD * s / 2, anchor="w", font=f["kicker"],
-                             text="LIGHT" if side == "light" else "DARK",
-                             fill=th["text"] if side == on_show else th["sub"])
+        side = app.look.side(app.windows_dark).upper()
+        self.create_text(self.pad + 12 * s, self.pad + self.row_h + self.HEAD * s / 2, anchor="w", font=f["kicker"],
+                         text=f"WINDOWS IS {side} NOW" if app.look.mode == "system" else side, fill=th["text"])
         for i, r in enumerate(self.rows):
             x1, y1, x2, y2 = self.box(i, w)
             cy = (y1 + y2) / 2
@@ -2030,7 +2136,7 @@ class Setting:
 class App:
     def __init__(self, root, folder, drive):
         self.root, self.folder, self.drive = root, folder, drive
-        self.look, self.windows_dark, self.said = looks.Choice(), windows_dark_mode(), ""
+        self.look, self.windows_dark = looks.Choice(), windows_dark_mode()
         self.th = th = dict(self.look.look(self.look.side(self.windows_dark)))   # shared by every part: see recolour
         self.s = s = root.winfo_fpixels("1i") / 96.0
         root.title(window_title(folder))
@@ -2145,20 +2251,10 @@ class App:
         self.recolour()
 
     def set_look(self, side, key):
-        """Use a set for dark or for light. It shows at once, unless the
-        window follows Windows and Windows is the other one just now."""
+        """Use a set for dark or for light: the menu offers those of the one on show."""
         setattr(self.look, side, key)
-        if self.look.mode != "system":
-            self.look.mode = side
         self.look.save()
         self.recolour()
-        if self.look.side(self.windows_dark) != side:
-            self.say(f"{self.look.look(side)['name']}: when Windows is {side}")
-
-    def say(self, text):
-        """A line at the bottom of whichever tab is on show."""
-        self.said = text
-        (self.footer if self.tab == "files" else self.pages[self.tab].footer).set_status(text)
 
     def recolour(self):
         """Put the chosen colours on everything there is, and leave the rest as it is."""

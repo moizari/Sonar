@@ -7,6 +7,10 @@ folder in the index for that stamp, lists the ones changed since the gap
 began, and looks up each file whose name the index has wrong. `filesearch
 catch-up` runs it when a catch-up finds a gap.
 
+The Windows image that Windows Sandbox and containers use is left out: every
+folder opened in there costs memory until the PC restarts (see
+regsearch.LAYERS). Its layers are still noticed when they come and go.
+
 The stamp is the folder's change time, not its modified date: programs that
 unpack files set the modified date back, and nothing sets the change time.
 """
@@ -106,6 +110,24 @@ def _known(con, folders):
     return names, dirs
 
 
+def _layers(con, root):
+    """The folders that hold the container image, and each layer in them."""
+    paths = fs.Paths(con, "", root)
+    tops = [f for f, in con.execute("SELECT frn FROM e WHERE dir = 1 AND name = 'Layers' COLLATE NOCASE").fetchall()
+            if fs.rs.is_layers(paths.folder(f) or "")]
+    marks = ",".join("?" * len(tops))
+    layers = con.execute(f"SELECT frn FROM e WHERE dir = 1 AND parent IN ({marks})", tops).fetchall()
+    return {fs.u64(f) for f in tops}, {fs.u64(f) for f, in layers}
+
+
+def _below(con, frns):
+    """Every folder inside these, as the index has it."""
+    marks = ",".join("(?)" for _ in frns)
+    return {fs.u64(f) for f, in con.execute(
+        f"WITH RECURSIVE inside(f) AS (VALUES {marks} UNION SELECT e.frn FROM e JOIN inside ON e.parent = inside.f "
+        "WHERE e.dir = 1) SELECT f FROM inside", [fs.s64(f) for f in frns])} - set(frns) if frns else set()
+
+
 def _apply(con, wrong, dirs, live):
     """Look up each file in wrong and put it in the index as it is now, or take it out."""
     updated = removed = 0
@@ -162,8 +184,9 @@ def repair(con, drive, disk=None):
 def _repair(con, gap, root, disk):
     t0, began = time.monotonic(), time.time()
     folders = {fs.u64(r[0]) for r in con.execute("SELECT frn FROM e WHERE dir = 1").fetchall()} | {fs.u64(root)}
+    tops, layers = _layers(con, fs.s64(root))
     changed, gone, closed = [], [], 0
-    for frn in folders:
+    for frn in folders - _below(con, layers):
         at, err = disk.changed_at(frn)
         if err in fs.GONE_ERRORS:
             gone.append(frn)
@@ -171,6 +194,8 @@ def _repair(con, gap, root, disk):
             closed += 1
         elif at >= gap["from"] - MARGIN:
             changed.append(frn)
+    gone += _below(con, layers.intersection(gone))   # nothing asked these: they went with their layer
+    changed = [f for f in changed if f not in layers]
     live, gone, updated, removed, read = _Listed(disk), set(gone), 0, 0, 0
     todo = changed + list(gone)
     for i in range(0, len(todo), FOLDERS):
@@ -195,9 +220,11 @@ def _repair(con, gap, root, disk):
                 live.places[f] = frn, n
                 if is_dir:
                     dirs.add(f)
-                    if f not in folders:   # new to the index, and so is everything in it
+                    if f not in folders and frn not in tops:   # new to the index, and so is everything in it
                         folders.add(f)
                         batch.append(f)
+                        if n.lower() == "layers" and fs.rs.is_layers(live.path(f)[0] or ""):
+                            tops.add(f)
         done = _apply(con, wrong, dirs, live)
         updated, removed = updated + done[0], removed + done[1]
     _close_gap(con, gap, began, closed)

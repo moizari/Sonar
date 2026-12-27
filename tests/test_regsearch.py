@@ -482,6 +482,25 @@ class SnapshotDiffTests(unittest.TestCase):
         d = rs.diff_snapshots(a, b)
         self.assertEqual((d["files_added"], d["files_removed"], d["files_changed"]), ([], [], []))
 
+    def test_the_windows_container_image_is_not_entered(self):
+        # Windows never lets go of a folder opened in there (see LAYERS).
+        layers = os.path.join(self.files, "Microsoft", "Windows", "Containers", "Layers")
+        os.makedirs(os.path.join(layers, "abc", "Files"))
+        opened, real = [], os.scandir
+        with mock.patch.object(os, "scandir", lambda p: (opened.append(p), real(p))[1]):
+            rows = [r for batch in rs.walk_files([self.files]) for r in batch]
+        self.assertIn(os.path.dirname(layers), opened)
+        self.assertEqual([p for p in opened if p.startswith(layers)], [])
+        self.assertIn("Layers", [r[2] for r in rows])
+        self.assertNotIn("abc", [r[2] for r in rows])
+
+    def test_a_snapshot_from_before_layers_were_left_out_compares_cleanly(self):
+        os.makedirs(os.path.join(self.files, "Microsoft", "Windows", "Containers", "Layers", "abc"))
+        with mock.patch.object(rs, "LAYERS", "\\no such folder"):
+            a = self.snap("a", sample_tree())
+        d = rs.diff_snapshots(a, self.snap("b", sample_tree()))
+        self.assertEqual((d["files_added"], d["files_removed"], d["files_changed"]), ([], [], []))
+
     def test_index_search_finds_no_key_named_after_a_whole_hive(self):
         # A live scan gives a whole hive (the root HKCU) no name of its own to match.
         tree = sample_tree()

@@ -298,6 +298,26 @@ class RecordTests(CleanTabCase):
             self.wait(app, lambda: p.view == "session")
 
 
+class DoneTests(tw.ClickCase):
+    def test_the_buttons_work_and_cost_nothing_to_draw_again(self):
+        app = self.show()
+        app.show_tab("cleanroom")
+        p, pressed = app.pages["cleanroom"], []
+        lst = p.changes
+        p.set_view("session")
+        lst.show_done("Undone", "", ["Checked"], [("Again", lambda: pressed.append("first")),
+                                                  ("Close", lambda: pressed.append("second"))])
+        app.root.update()
+        lst.draw()
+        for tag in ("done-Again", "done-Close"):
+            self.click(lst, tag)
+        self.assertEqual(pressed, ["first", "second"])
+        commands = len(lst._tclCommands)
+        for _ in range(20):
+            lst.draw()
+        self.assertEqual(len(lst._tclCommands), commands)
+
+
 class SessionTests(CleanTabCase):
 
     def open(self, **fields):
